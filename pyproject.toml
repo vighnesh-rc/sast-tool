@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sast-tool"
+version = "0.1.0"
+description = "A lightweight AST + taint-tracking SAST scanner for JavaScript/TypeScript."
+requires-python = ">=3.10"
+dependencies = [
+    "tree-sitter==0.21.3",
+    "tree-sitter-languages==1.10.2",
+]
+
+[project.scripts]
+sast = "sast.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sast*"]
