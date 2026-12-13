@@ -36,26 +36,65 @@ FUNCTION_NODE_TYPES = {
 _COERCION_CALLS = {"Number", "parseInt", "parseFloat", "Boolean"}
 
 
-def flatten_path(node: Node | None, pf: ParsedFile) -> str:
+_LITERAL_NODE_TYPES = {"string", "number", "true", "false", "null", "undefined", "regex"}
+
+
+PathCache = dict[tuple[int, int, str], str]
+
+
+def flatten_path(node: Node | None, pf: ParsedFile, cache: PathCache | None = None) -> str:
     """Turn a member-expression / identifier chain into a dotted string,
-    e.g. `req.query.id` or `child_process.exec`."""
-    if node is None:
-        return ""
-    t = node.type
-    if t in ("identifier", "property_identifier"):
-        return pf.text(node)
-    if t == "member_expression":
-        obj = flatten_path(node.child_by_field_name("object"), pf)
-        prop_node = node.child_by_field_name("property")
-        prop = pf.text(prop_node) if prop_node else ""
-        return f"{obj}.{prop}" if obj else prop
-    if t == "subscript_expression":
-        return flatten_path(node.child_by_field_name("object"), pf)
-    if t == "call_expression":
-        return flatten_path(node.child_by_field_name("function"), pf)
-    if t == "parenthesized_expression" and node.named_children:
-        return flatten_path(node.named_children[0], pf)
-    return pf.text(node)
+    e.g. `req.query.id` or `child_process.exec`.
+
+    Iterative rather than recursive so that very long call/member chains
+    (e.g. `a.then(f).then(f)...` in generated code) cannot hit Python's
+    recursion limit. With a `cache` (one per parsed file), every node on a
+    chain is flattened once, which keeps analysis of an n-call chain linear
+    instead of quadratic (each nested call is visited, and would otherwise
+    re-flatten everything below it).
+    """
+    # Descend to the base of the chain (or to an already-flattened node),
+    # remembering each step and the property segment it contributes.
+    steps: list[tuple[Node, str | None]] = []
+    base = ""
+    current = node
+    while current is not None:
+        if cache is not None:
+            hit = cache.get((current.start_byte, current.end_byte, current.type))
+            if hit is not None:
+                base = hit
+                break
+        t = current.type
+        if t in ("identifier", "property_identifier"):
+            base = pf.text(current)
+            steps.append((current, None))
+            break
+        if t == "member_expression":
+            prop_node = current.child_by_field_name("property")
+            steps.append((current, pf.text(prop_node) if prop_node else ""))
+            current = current.child_by_field_name("object")
+        elif t == "subscript_expression":
+            steps.append((current, None))
+            current = current.child_by_field_name("object")
+        elif t == "call_expression":
+            steps.append((current, None))
+            current = current.child_by_field_name("function")
+        elif t == "parenthesized_expression" and current.named_children:
+            steps.append((current, None))
+            current = current.named_children[0]
+        else:
+            base = pf.text(current)
+            steps.append((current, None))
+            break
+
+    # Rebuild bottom-up, caching each intermediate result.
+    value = base
+    for step_node, prop in reversed(steps):
+        if prop is not None:
+            value = f"{value}.{prop}" if value else prop
+        if cache is not None:
+            cache[(step_node.start_byte, step_node.end_byte, step_node.type)] = value
+    return value
 
 
 def _match_source(path: str) -> SourceDef | None:
@@ -65,9 +104,15 @@ def _match_source(path: str) -> SourceDef | None:
     return None
 
 
-def _match_call_sink(path: str) -> SinkDef | None:
+def _match_call_sink(path: str, *, constructor: bool = False) -> SinkDef | None:
+    """Match a callee path against call sinks. With ``constructor=True`` (a
+    ``new X(...)`` expression) only sinks marked ``constructible`` match, so
+    e.g. ``new URL(x)`` or ``new Set(x)`` never hit ``fetch``/``exec`` style
+    suffix patterns."""
     for s in SINKS:
         if s.is_property_assignment:
+            continue
+        if constructor and not s.constructible:
             continue
         if path == s.pattern or path.endswith("." + s.pattern):
             return s
@@ -84,90 +129,115 @@ def _match_property_sink(property_name: str) -> SinkDef | None:
 class FunctionTaintAnalyzer:
     """Runs one taint-tracking pass over a single function/module scope."""
 
-    def __init__(self, pf: ParsedFile, file_relpath: str):
+    def __init__(self, pf: ParsedFile, file_relpath: str, path_cache: PathCache | None = None):
         self.pf = pf
         self.file_relpath = file_relpath
+        self._path_cache: PathCache = path_cache if path_cache is not None else {}
         self.tainted: set[str] = set()
         self.taint_origin: dict[str, str] = {}
         self.findings: list[Finding] = []
 
     # -- taint evaluation -----------------------------------------------
 
+    def _path(self, node: Node | None) -> str:
+        return flatten_path(node, self.pf, self._path_cache)
+
     def _expr_is_tainted(self, node: Node | None) -> tuple[bool, str]:
-        if node is None:
-            return False, ""
-        t = node.type
+        """Return (is_tainted, description of the first taint origin found).
 
-        if t == "identifier":
-            name = self.pf.text(node)
-            if name in self.tainted:
-                return True, self.taint_origin.get(name, f"tainted variable `{name}`")
-            return False, ""
+        Implemented as an explicit depth-first worklist rather than recursion
+        so that deeply nested expressions (e.g. thousands of `+` operands in
+        generated/minified code) cannot raise RecursionError. Children are
+        pushed in reverse so they are visited left-to-right, which preserves
+        the "first tainted operand wins" description of the old recursive
+        version.
+        """
+        stack: list[Node] = [node] if node is not None else []
+        while stack:
+            current = stack.pop()
+            t = current.type
 
-        if t in ("member_expression", "subscript_expression"):
-            path = flatten_path(node, self.pf)
-            src = _match_source(path)
-            if src:
-                return True, f"{src.description} (`{path}`)"
-            return self._expr_is_tainted(node.child_by_field_name("object"))
+            if t == "identifier":
+                name = self.pf.text(current)
+                if name in self.tainted:
+                    return True, self.taint_origin.get(name, f"tainted variable `{name}`")
+                continue
 
-        if t == "call_expression":
-            path = flatten_path(node, self.pf)
-            src = _match_source(path)
-            if src:
-                return True, f"{src.description} (`{path}`)"
-            callee_short = path.rsplit(".", 1)[-1] if path else ""
-            args_node = node.child_by_field_name("arguments")
-            if args_node:
-                for arg in args_node.named_children:
-                    tainted, desc = self._expr_is_tainted(arg)
-                    if tainted:
-                        if callee_short in _COERCION_CALLS:
-                            # Coercing to a number/bool is treated as a taint
-                            # boundary for injection-style bugs (still worth
-                            # revisiting for e.g. prototype pollution).
-                            return False, ""
-                        return True, desc
-            return False, ""
+            if t in ("member_expression", "subscript_expression"):
+                path = self._path(current)
+                src = _match_source(path)
+                if src:
+                    return True, f"{src.description} (`{path}`)"
+                obj = current.child_by_field_name("object")
+                if obj is not None:
+                    stack.append(obj)
+                continue
 
-        if t == "binary_expression":
-            lt, ld = self._expr_is_tainted(node.child_by_field_name("left"))
-            if lt:
-                return True, ld
-            return self._expr_is_tainted(node.child_by_field_name("right"))
+            if t == "call_expression":
+                path = self._path(current)
+                src = _match_source(path)
+                if src:
+                    return True, f"{src.description} (`{path}`)"
+                callee_short = path.rsplit(".", 1)[-1] if path else ""
+                if callee_short in _COERCION_CALLS:
+                    # Coercing to a number/bool is treated as a taint boundary
+                    # for injection-style bugs (still worth revisiting for
+                    # e.g. prototype pollution).
+                    continue
+                pending: list[Node] = []
+                # A method call on a tainted receiver returns tainted data
+                # (`s.trim()`, `s.toLowerCase()`, `s.split(",")`, ...).
+                callee = current.child_by_field_name("function")
+                if callee is not None and callee.type == "member_expression":
+                    receiver = callee.child_by_field_name("object")
+                    if receiver is not None:
+                        pending.append(receiver)
+                args_node = current.child_by_field_name("arguments")
+                if args_node is not None:
+                    pending.extend(args_node.named_children)
+                stack.extend(reversed(pending))
+                continue
 
-        if t == "template_string":
-            for child in node.named_children:
-                if child.type == "template_substitution" and child.named_children:
-                    tainted, desc = self._expr_is_tainted(child.named_children[0])
-                    if tainted:
-                        return True, desc
-            return False, ""
+            if t == "template_string":
+                subs = [c.named_children[0] for c in current.named_children
+                        if c.type == "template_substitution" and c.named_children]
+                stack.extend(reversed(subs))
+                continue
 
-        if t == "parenthesized_expression":
-            inner = node.named_children[0] if node.named_children else None
-            return self._expr_is_tainted(inner)
+            if t in _LITERAL_NODE_TYPES:
+                continue
 
-        if t in ("string", "number", "true", "false", "null", "undefined", "regex"):
-            return False, ""
+            if t in FUNCTION_NODE_TYPES:
+                # A function *value* is not tainted data just because its body
+                # mentions a tainted variable (`setTimeout(() => log(x))`).
+                # Its body is analyzed as its own scope.
+                continue
 
-        # Fallback for node types we don't special-case (ternaries, spreads,
-        # arrays, objects, etc.): if ANY named child is tainted, propagate.
-        for child in node.named_children:
-            tainted, desc = self._expr_is_tainted(child)
-            if tainted:
-                return True, desc
+            # binary_expression, parenthesized_expression and every node type
+            # we don't special-case (ternaries, spreads, arrays, objects,
+            # await, TS `as`/non-null, new, ...): propagate if ANY named child
+            # is tainted.
+            stack.extend(reversed(current.named_children))
         return False, ""
 
     # -- sink checks -------------------------------------------------------
 
     def _check_call_sink(self, node: Node):
-        path = flatten_path(node, self.pf)
+        """`f(...)` call sinks."""
+        path = self._path(node)
         sink = _match_call_sink(path)
-        if not sink:
-            return
-        args_node = node.child_by_field_name("arguments")
-        if not args_node:
+        if sink:
+            self._check_sink_arguments(node, sink, node.child_by_field_name("arguments"), f"`{path}(...)`")
+
+    def _check_new_sink(self, node: Node):
+        """`new F(...)` constructor sinks (e.g. `new Function(body)`)."""
+        path = self._path(node.child_by_field_name("constructor"))
+        sink = _match_call_sink(path, constructor=True)
+        if sink:
+            self._check_sink_arguments(node, sink, node.child_by_field_name("arguments"), f"`new {path}(...)`")
+
+    def _check_sink_arguments(self, node: Node, sink: SinkDef, args_node: Node | None, sink_label: str):
+        if args_node is None:
             return
         args = args_node.named_children
         indices = sink.arg_indices if sink.arg_indices else tuple(range(len(args)))
@@ -186,7 +256,7 @@ class FunctionTaintAnalyzer:
                     message=sink.message,
                     snippet=self.pf.snippet_of(node),
                     tainted_source=desc,
-                    sink=f"`{path}(...)`",
+                    sink=sink_label,
                     cwe=sink.cwe,
                 ))
                 break
@@ -211,19 +281,26 @@ class FunctionTaintAnalyzer:
                 message=sink.message,
                 snippet=self.pf.snippet_of(assign_node),
                 tainted_source=desc,
-                sink=f"`{flatten_path(left, self.pf)}`",
+                sink=f"`{self._path(left)}`",
                 cwe=sink.cwe,
             ))
 
-    def _record_assignment(self, name_node: Node | None, value_node: Node | None):
+    def _record_assignment(self, name_node: Node | None, value_node: Node | None, *, augmented: bool = False):
+        """Update taint for `name = value` (or `name op= value` when augmented).
+
+        A plain assignment replaces the variable's taint. An augmented one
+        (`+=`, `||=`, `??=`, ...) combines old and new values, so it can add
+        taint but never clears it: `s += "x"` keeps a tainted `s` tainted.
+        """
         if name_node is None or name_node.type != "identifier" or value_node is None:
             return
         name = self.pf.text(name_node)
         tainted, desc = self._expr_is_tainted(value_node)
         if tainted:
+            if not (augmented and name in self.tainted):  # keep the original origin
+                self.taint_origin[name] = desc
             self.tainted.add(name)
-            self.taint_origin[name] = desc
-        else:
+        elif not augmented:
             self.tainted.discard(name)
             self.taint_origin.pop(name, None)
 
@@ -233,29 +310,37 @@ class FunctionTaintAnalyzer:
         self._walk(scope_root)
         return self.findings
 
-    def _walk(self, node: Node):
+    def _visit(self, node: Node):
         t = node.type
 
         if t == "variable_declarator":
             self._record_assignment(node.child_by_field_name("name"), node.child_by_field_name("value"))
 
         elif t in ("assignment_expression", "augmented_assignment_expression"):
-            # augmented_assignment_expression covers +=, -=, etc. (a separate
-            # node type from plain `=` in the tree-sitter JS/TS grammar).
+            # augmented_assignment_expression covers +=, -=, ||=, ??=, etc. (a
+            # separate node type from plain `=` in the tree-sitter JS/TS grammar).
             left = node.child_by_field_name("left")
             right = node.child_by_field_name("right")
             if left is not None and left.type == "member_expression":
                 self._check_property_assignment_sink(node, left, right)
             else:
-                self._record_assignment(left, right)
+                self._record_assignment(left, right, augmented=(t == "augmented_assignment_expression"))
 
         elif t == "call_expression":
             self._check_call_sink(node)
 
-        for child in node.children:
-            if child.type in FUNCTION_NODE_TYPES:
-                continue  # nested scopes get their own analyzer pass
-            self._walk(child)
+        elif t == "new_expression":
+            self._check_new_sink(node)
+
+    def _walk(self, root: Node):
+        """Pre-order, document-order traversal of one scope, skipping nested
+        function scopes (they get their own analyzer pass). Iterative so deeply
+        nested code cannot exhaust Python's recursion limit."""
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            self._visit(node)
+            stack.extend(reversed([c for c in node.children if c.type not in FUNCTION_NODE_TYPES]))
 
 
 def collect_scope_roots(root: Node) -> list[Node]:
@@ -274,7 +359,8 @@ def collect_scope_roots(root: Node) -> list[Node]:
 
 def analyze_file(pf: ParsedFile, file_relpath: str) -> list[Finding]:
     findings: list[Finding] = []
+    path_cache: PathCache = {}  # shared by every scope of this file
     for scope_root in collect_scope_roots(pf.root):
-        analyzer = FunctionTaintAnalyzer(pf, file_relpath)
+        analyzer = FunctionTaintAnalyzer(pf, file_relpath, path_cache)
         findings.extend(analyzer.analyze(scope_root))
     return findings

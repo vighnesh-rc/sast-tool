@@ -27,6 +27,7 @@ class SinkDef:
     message: str
     arg_indices: tuple[int, ...] = field(default_factory=lambda: (0,))  # which call args to check; () = all
     is_property_assignment: bool = False  # True for things like `el.innerHTML = x`
+    constructible: bool = False  # also matched as a constructor, i.e. `new Function(x)`
 
 
 # --- Taint sources ----------------------------------------------------------
@@ -57,8 +58,11 @@ SINKS: list[SinkDef] = [
     # --- Code injection ---
     SinkDef("eval", VulnClass.CODE_INJECTION, Severity.CRITICAL, "CWE-95",
             "Tainted data flows into eval(), allowing arbitrary code execution."),
+    # `Function(...)` and `new Function(...)` both compile their arguments
+    # (parameter names and body) as code, so every argument is checked.
     SinkDef("Function", VulnClass.CODE_INJECTION, Severity.CRITICAL, "CWE-95",
-            "Tainted data used to construct a Function(), allowing arbitrary code execution."),
+            "Tainted data used to construct a Function(), allowing arbitrary code execution.",
+            arg_indices=(), constructible=True),
     SinkDef("setTimeout", VulnClass.CODE_INJECTION, Severity.HIGH, "CWE-95",
             "Tainted data passed as a string to setTimeout(), which evaluates it as code."),
     SinkDef("setInterval", VulnClass.CODE_INJECTION, Severity.HIGH, "CWE-95",

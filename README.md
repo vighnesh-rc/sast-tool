@@ -69,7 +69,20 @@ python -m sast.cli ./my-project -f html -o report.html
 
 # Fail the build if anything HIGH or above is found
 python -m sast.cli ./my-project --fail-on HIGH
+
+# Raise the per-file size limit for directory scans (KiB; 0 = no limit)
+python -m sast.cli ./my-project --max-file-size 8192
 ```
+
+Exit codes: `0` = no findings at/above `--fail-on`, `1` = findings at/above
+`--fail-on`, `2` = usage error, unwritable output path, or internal scanner
+failure.
+
+During directory scans, files larger than `--max-file-size` (default 2048
+KiB) and `*.min.js` files are skipped. So is any single file that fails to
+parse or analyze, while the rest of the scan continues. Skipped files and the
+reason are listed under `files_skipped` in the JSON report. A file passed
+directly as the target is always scanned.
 
 If you installed with `pip install -e .`, a `sast` command is also
 available directly:
