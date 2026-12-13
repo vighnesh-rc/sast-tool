@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import json
 from pathlib import Path
 
@@ -20,7 +21,11 @@ def to_console(result: ScanResult, use_color: bool = True) -> str:
     findings = result.sorted_findings()
 
     if not findings:
-        lines.append(f"Scanned {result.files_scanned} file(s) -- no findings. \u2705")
+        # Plain ASCII on purpose: console output must be printable on any
+        # code page (e.g. Windows cp1252 when stdout is redirected).
+        lines.append(f"Scanned {result.files_scanned} file(s) -- no findings.")
+        if result.files_skipped:
+            lines.append(f"({len(result.files_skipped)} file(s) skipped)")
         return "\n".join(lines)
 
     for f in findings:
@@ -98,6 +103,16 @@ _FINDING_TEMPLATE = """<div class="finding {sev}">
 """
 
 
+def _esc(value: object) -> str:
+    """HTML-escape a value for both text and attribute contexts.
+
+    Every field of a finding can contain text taken from the scanned code
+    (snippets, sink/source paths, file names), which may be hostile, so
+    nothing is interpolated into the report unescaped.
+    """
+    return html.escape(str(value), quote=True)
+
+
 def to_html(result: ScanResult) -> str:
     findings = result.sorted_findings()
     counts = result.counts_by_severity()
@@ -105,25 +120,25 @@ def to_html(result: ScanResult) -> str:
 
     blocks = []
     for f in findings:
-        source_line = f"source: {f.tainted_source}<br>" if f.tainted_source else ""
-        sink_line = f"sink: {f.sink}" if f.sink else ""
+        source_line = f"source: {_esc(f.tainted_source)}<br>" if f.tainted_source else ""
+        sink_line = f"sink: {_esc(f.sink)}" if f.sink else ""
         blocks.append(_FINDING_TEMPLATE.format(
-            sev=f.severity.value,
-            vuln_class=f.vuln_class.value,
-            file=f.file_path,
-            line=f.line,
-            cwe=f.cwe or "",
-            message=f.message,
+            sev=_esc(f.severity.value),
+            vuln_class=_esc(f.vuln_class.value),
+            file=_esc(f.file_path),
+            line=_esc(f.line),
+            cwe=_esc(f.cwe or ""),
+            message=_esc(f.message),
             source_line=source_line,
             sink_line=sink_line,
-            snippet=f.snippet.replace("<", "&lt;").replace(">", "&gt;"),
+            snippet=_esc(f.snippet),
         ))
 
     return _HTML_TEMPLATE.format(
         files_scanned=result.files_scanned,
         finding_count=len(findings),
-        summary_line=summary_line,
-        findings_html="\n".join(blocks) if blocks else "<p>No findings. \u2705</p>",
+        summary_line=_esc(summary_line),
+        findings_html="\n".join(blocks) if blocks else "<p>No findings.</p>",
     )
 
 
