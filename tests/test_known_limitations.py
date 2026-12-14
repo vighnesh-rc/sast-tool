@@ -23,23 +23,23 @@ def xfail(reason: str):
 
 # --- False negatives ------------------------------------------------------------
 
-@xfail("P1: destructuring patterns are not tracked")
+# Resolved in P1 phase 1 (pattern binding); kept as a regression test.
 def test_fn_object_destructuring():
     assert "SQLI" in classes("function h(req){ const { id } = req.query; db.query('S' + id); }")
 
 
-@xfail("P1: object field stores are not tracked")
+# Resolved in P1 phase 1 (pattern binding); kept as a regression test.
 def test_fn_object_property_store():
     assert "CODE_INJECTION" in classes("function h(req){ const o = {}; o.x = req.query.a; eval(o.x); }")
 
 
-@xfail("P1: shorthand properties are not evaluated")
+# Resolved in P1 phase 1 (pattern binding); kept as a regression test.
 def test_fn_shorthand_property():
     assert "SSRF" in classes(
         "function h(req){ const url = req.query.u; const opts = { url }; axios.get(opts); }")
 
 
-@xfail("P1: for-of / for-in bindings are not tracked")
+# Resolved in P1 phase 1 (pattern binding); kept as a regression test.
 def test_fn_for_of_binding():
     assert "CODE_INJECTION" in classes("function h(req){ for (const k of req.query.list) { eval(k); } }")
 
