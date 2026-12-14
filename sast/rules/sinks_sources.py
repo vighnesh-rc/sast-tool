@@ -125,10 +125,118 @@ SINKS: list[SinkDef] = [
             "Tainted data used as a fetch() URL, enabling server-side request forgery."),
 ]
 
-# Calls that neutralize taint for *some* sinks. This is intentionally small and
-# conservative -- a real tool would track sanitizer/sink pairs (e.g.
-# encodeURIComponent is fine for URLs but does nothing for SQL). We only trust
-# sanitizers that are essentially universal.
+# --- Sanitizers ---------------------------------------------------------------
+# Sanitization is vulnerability-class-specific. Each sanitizer has a *kind*
+# (what kind of guarantee its output carries) and the set of taint classes
+# that guarantee neutralizes. The taint engine records which kind removed
+# which class, so later operations can decide whether the guarantee survives.
+
+# The vulnerability classes tracked by taint analysis (those with sinks).
+TAINT_CLASSES: tuple[VulnClass, ...] = (
+    VulnClass.XSS,
+    VulnClass.SQLI,
+    VulnClass.COMMAND_INJECTION,
+    VulnClass.PATH_TRAVERSAL,
+    VulnClass.SSRF,
+    VulnClass.CODE_INJECTION,
+)
+
+
+@dataclass(frozen=True)
+class CoercionDef:
+    """A JavaScript built-in whose result has a fixed, inert alphabet.
+
+    Matched by *exact* callee path only (optionally behind a global-object
+    prefix such as `window.`), and only while the root name is not shadowed
+    or reassigned in the file -- `myLib.Number(x)` or a local
+    `function parseInt(s) { return s }` is not a coercion.
+    """
+    paths: tuple[str, ...]
+    kind: str
+    neutralizes: frozenset[VulnClass]
+    rationale: str
+
+
+# Output of Number()/parseInt()/parseFloat()/BigInt() is a decimal numeric
+# string: digits, `.`, `+`, `-`, `e`, or NaN / Infinity. That alphabet cannot
+# form SQL, shell, HTML/JS or path-traversal syntax -- but it CAN form a host
+# or port: 'http://' + Number('2130706433') is http://127.0.0.1 written in
+# decimal, and 'http://internal:' + parseInt(p) is a port scan. So numeric
+# coercion does NOT neutralize SSRF.
+_NUMERIC_SAFE = frozenset(TAINT_CLASSES) - {VulnClass.SSRF}
+
+COERCIONS: tuple[CoercionDef, ...] = (
+    CoercionDef(
+        paths=("Number", "parseInt", "parseFloat", "BigInt", "Number.parseInt", "Number.parseFloat"),
+        kind="numeric",
+        neutralizes=_NUMERIC_SAFE,
+        rationale="decimal numeric output; still able to encode a host (decimal IP) or port, so not SSRF-safe",
+    ),
+    CoercionDef(
+        paths=("Boolean",),
+        kind="boolean",
+        neutralizes=frozenset(TAINT_CLASSES),
+        rationale="output is exactly `true` or `false`",
+    ),
+)
+
+# Global-object prefixes under which the built-ins above are also reachable
+# (`window.parseInt`, `globalThis.Number`).
+GLOBAL_OBJECT_NAMES: frozenset[str] = frozenset({"window", "globalThis", "global", "self"})
+
+# Operations that keep a sanitizer kind's guarantee, i.e. whose result is
+# built only from characters of the (sanitized) receiver plus
+# developer-controlled literals. Their *arguments* are always evaluated
+# independently and conservatively: an attacker-controlled argument makes the
+# result tainted no matter what the method is.
+#
+# Deliberately excluded for numeric/boolean values:
+#   - toString(radix) with radix > 10: base 11..36 output contains letters, so
+#     an attacker who picks the number picks a word (`whoami` in base 36,
+#     `dd` in base 16). toString() with no argument or a literal radix 2..10
+#     is allowed (RADIX_RESTRICTED_METHODS below; the radix check is
+#     FunctionTaintAnalyzer._radix_is_inert in sast/taint/tracker.py).
+#   - toLocaleString(): locale/options can add currency names, units and
+#     non-ASCII punctuation; not statically verifiable.
+#   - replace/replaceAll/concat/repeat and every other method: not needed and
+#     not verified -- treated as unknown calls (sanitization is lost).
+_INERT_ALPHABET_METHODS = frozenset({
+    "toString",        # only with no args or a literal radix 2..10
+    "toFixed", "toPrecision", "toExponential",  # digits, '.', '-', 'e', '+'
+    "valueOf",
+    "trim", "trimStart", "trimEnd",             # removes characters only
+    "toLowerCase", "toUpperCase",               # 'NaN' -> 'NAN', 'true' -> 'TRUE'
+    "slice", "substring", "substr", "at", "charAt",  # substrings of the receiver
+    "padStart", "padEnd",                       # pad text is an (evaluated) argument
+    "split", "join",                            # separator is an (evaluated) argument
+})
+
+PRESERVING_METHODS: dict[str, frozenset[str]] = {
+    "numeric": _INERT_ALPHABET_METHODS,
+    "boolean": _INERT_ALPHABET_METHODS,
+}
+
+# Built-in *functions* that preserve a kind when applied to a sanitized value
+# (`String(Number(x))` is still a decimal string).
+PRESERVING_FUNCTIONS: dict[str, frozenset[str]] = {
+    "numeric": frozenset({"String"}),
+    "boolean": frozenset({"String"}),
+}
+
+# Methods whose preservation additionally depends on a statically-known
+# argument. toString(radix) is inert only for radix 2..10.
+RADIX_RESTRICTED_METHODS: frozenset[str] = frozenset({"toString"})
+
+# Every built-in name whose trust depends on it not being shadowed.
+GUARDED_BUILTIN_NAMES: frozenset[str] = frozenset(
+    {p.split(".")[0] for c in COERCIONS for p in c.paths}
+    | {f for fs in PRESERVING_FUNCTIONS.values() for f in fs}
+    | GLOBAL_OBJECT_NAMES
+)
+
+
+# DEPRECATED: not used by the engine (see COERCIONS above, which is class-
+# specific). Kept only so existing imports keep working.
 UNIVERSAL_SANITIZERS = {
     "Number",
     "parseInt",
