@@ -171,6 +171,31 @@ a production-grade one. Concretely:
   placeholder itself happens to be a plain string, though in practice the
   parameterized form (`db.query("... = ?", [id])`) has a static first
   argument and won't trigger.
+- **Destructuring, shorthand properties and loop bindings are tracked**
+  (`const { id } = req.query`, `const { query } = req`, `[a, ...rest]`,
+  defaults, `{ url }`, `for (const x of …)` / `for (const k in …)`), but
+  **object tracking is field-insensitive**: storing tainted data into any
+  field (`o.x = req.query.a`) taints the whole object, so a later read of an
+  unrelated field (`o.y`) is also reported, and a later safe store
+  (`o.x = "safe"`) does not clear it. This is a deliberate
+  false-positive-leaning trade-off; per-field access-path tracking is
+  planned. Stores through `this` (`this.x = …`) are not tracked.
+  - This is most visible on framework objects: `req.session.user = req.body.user`
+    taints all of `req` (so `req.user.id` is then reported), and
+    `res.locals.x = …` taints all of `res`. Tracking parameter objects one
+    level deep is planned.
+  - Stores into a sink property (`el.innerHTML = …`, `el.outerHTML = …`)
+    are reported at the sink but do **not** taint the receiver `el`.
+  - Destructuring builds a source path only from keys that are valid
+    identifiers: `{ query } = req` reads `req.query`, but
+    `{ 'query.x': v } = req` reads one property literally named `query.x`.
+    TypeScript `as`, `!` and `satisfies` are looked through.
+- **Callback parameters are not tainted.** `req.query.list.forEach((k) => eval(k))`
+  is missed: each function is analyzed separately, and the callback's
+  parameter `k` is not linked to the array it iterates (the same holds for
+  `map`, `filter`, etc.). Use `for (const k of …)`, which is tracked.
+- **Function parameters with default values and `catch` parameters are
+  not bound** (`function h(req, x = req.query.a)`, `catch ({ message })`).
 - **Scope shadowing** across nested blocks isn't fully modeled — a
   same-named variable in an inner block will be treated as the same
   variable as an outer one within a single scope-root analysis pass.
