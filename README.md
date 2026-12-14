@@ -100,8 +100,8 @@ python -m sast.cli examples/vulnerable_app.js
 You should see findings for SQL injection, command injection, XSS, path
 traversal, SSRF, `eval` code injection, a hardcoded API key, and insecure
 randomness — plus two "safe" routes at the bottom of the file that should
-**not** be flagged (they demonstrate taint-clearing via `Number()`
-coercion and static, non-tainted strings).
+**not** be flagged (they demonstrate a parameterized query fed by a
+`Number()`-coerced value, and static, non-tainted strings).
 
 ## Running tests
 
@@ -138,10 +138,14 @@ sast/
    - A variable becomes tainted when it's assigned an expression that
      touches a known **source** (`req.query`, `req.body`, `location.hash`,
      `process.env`, ...) or another already-tainted variable.
-   - Taint propagates through string concatenation (`+`), template
-     literals (`` `${x}` ``), and most function-call arguments — except a
-     small allow-list of coercions (`Number()`, `parseInt()`, ...) which
-     are treated as a taint boundary.
+   - Taint is tracked **per vulnerability class**. It propagates through
+     string concatenation (`+`), template literals (`` `${x}` ``), and
+     function-call arguments. Built-in coercions are class-specific
+     sanitizers: `Number()`, `parseInt()`, `parseFloat()`, `BigInt()`
+     neutralize SQL injection, command injection, XSS, code injection and
+     path traversal — but **not SSRF**, because a number can still be a
+     host (`'http://' + Number('2130706433')` is `127.0.0.1`) or a port.
+     `Boolean()` neutralizes all classes.
    - Re-assigning a tainted variable to something untainted clears it.
 4. Every call to a known **sink** (`eval`, `exec`, `*.query`, `innerHTML =`,
    `fs.readFile`, `axios.get`, ...) has its relevant arguments checked
@@ -160,11 +164,30 @@ a production-grade one. Concretely:
   walked in source order rather than modeled precisely, so it's possible
   to get occasional false positives/negatives around complex conditional
   logic.
-- **Sanitizer-awareness is minimal.** Only a tiny allow-list of type
-  coercions clear taint; things like a real `escapeHtml()`/DOMPurify call
-  are *not* recognized as sanitizers (so a properly-sanitized value may
-  still be flagged — a false positive you'd triage away, which mirrors
-  how early-stage real SAST tools behave too).
+- **Sanitizer-awareness is minimal and conservative.** Only the built-in
+  coercions above are sanitizers so far; library sanitizers such as
+  `escapeHtml()`/DOMPurify are *not* recognized yet (a properly-sanitized
+  value may still be flagged — a false positive you'd triage away).
+  - Coercions are trusted only as the real built-ins, by exact name
+    (`Number(x)`, `window.parseInt(x)`) — never `myLib.Number(x)`.
+  - Sanitization survives data movement (assignment, destructuring,
+    loops, stores, `+`) and a short, explicit list of methods whose result
+    is built only from the receiver's characters (`toFixed`, `trim`,
+    `slice`, `padStart`, `join`, `toString()` / `toString(2..10)`, ...).
+    `toString(16)`/`toString(36)` are excluded: letters let an attacker
+    spell words (`whoami`). **Any other call — including your own helper
+    functions — loses the sanitization** (`fmt(Number(x))` is reported).
+    Arguments of the listed methods are always treated as fresh input, so
+    `s.slice(Number(req.query.i))` is reported (a conservative false
+    positive).
+  - **Built-in shadowing is detected file-wide (temporary).** If a file
+    declares, imports, takes as a parameter or reassigns `Number`,
+    `parseInt`, `String`, `window`, ... *anywhere* — even inside an
+    unrelated function — that built-in is not trusted *anywhere* in the
+    file. This can cause false positives in files that legitimately use
+    such names, never missed findings. Scope-aware resolution is planned.
+    Reflective rewrites (`window['parseInt'] = f`,
+    `Object.defineProperty(...)`) are not detected.
 - **The SQL injection rule is a heuristic** (any `.query()`/`.execute()`
   call with a tainted first argument), not schema-aware — it doesn't know
   the difference between a parameterized call and one where the

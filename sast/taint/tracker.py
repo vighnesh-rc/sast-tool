@@ -8,9 +8,14 @@ Design (see README for the full write-up of what this does and doesn't do):
     still catching the classic "request data flows straight into a sink
     inside one handler" bug class, which is the overwhelming majority of
     real-world SAST findings in this space.
-  * Within a scope we walk the AST in document order, maintaining a set of
-    variable names currently considered tainted. Assignment re-evaluates
-    taint (so re-assigning a tainted variable to a safe literal clears it).
+  * Within a scope we walk the AST in document order, maintaining a map from
+    variable name to its class-specific `Taint` (see `sast/taint/labels.py`).
+    A definite assignment replaces the value (so re-assigning a tainted
+    variable to a safe literal clears it); compound assignment and object
+    stores join with the previous value.
+  * Sanitization is class-specific: a sanitizer moves the classes it
+    neutralizes from "live" to "sanitized (by kind)". Data movement and
+    explicitly listed operations keep that; any other call restores it.
   * Destructuring patterns, `for...of` / `for...in` loop variables and
     shorthand properties are bound like plain assignments. Objects are
     field-insensitive: a tainted store `o.x = v` taints all of `o` (weak
@@ -21,11 +26,26 @@ Design (see README for the full write-up of what this does and doesn't do):
 """
 from __future__ import annotations
 
+import re
+
 from tree_sitter import Node
 
 from sast.models import Finding
 from sast.parser import ParsedFile
-from sast.rules.sinks_sources import SINKS, SOURCES, SinkDef, SourceDef
+from sast.rules.sinks_sources import (
+    COERCIONS,
+    GLOBAL_OBJECT_NAMES,
+    GUARDED_BUILTIN_NAMES,
+    PRESERVING_FUNCTIONS,
+    PRESERVING_METHODS,
+    RADIX_RESTRICTED_METHODS,
+    SINKS,
+    SOURCES,
+    SinkDef,
+    SourceDef,
+)
+from sast.taint import labels
+from sast.taint.labels import CLEAN, Taint
 
 FUNCTION_NODE_TYPES = {
     "function_declaration",
@@ -37,7 +57,15 @@ FUNCTION_NODE_TYPES = {
     "generator_function_declaration",
 }
 
-_COERCION_CALLS = {"Number", "parseInt", "parseFloat", "Boolean"}
+# Exact callee path -> (kind, neutralized class bits). See COERCIONS.
+_COERCION_BY_PATH: dict[str, tuple[str, int]] = {
+    p: (c.kind, labels.class_mask(c.neutralizes)) for c in COERCIONS for p in c.paths
+}
+
+_ALL_PRESERVING_METHODS: frozenset[str] = frozenset().union(*PRESERVING_METHODS.values())
+
+# Expression evaluation modes (how a node combines its children's taint).
+_JOIN, _UNKNOWN_CALL, _COERCE, _PRESERVE_METHOD, _PRESERVE_FUNCTION = range(5)
 
 _ASSIGNMENT_TYPES = ("assignment_expression", "augmented_assignment_expression")
 
@@ -150,20 +178,177 @@ def _match_property_sink(property_name: str) -> SinkDef | None:
     return None
 
 
+# --- Built-in shadowing (temporary, file-wide; see find_shadowed_builtins) ----
+
+_DECLARATION_NAME_PARENTS = {
+    "variable_declarator", "function_declaration", "function", "function_expression",
+    "generator_function", "generator_function_declaration", "class_declaration", "class",
+    # TypeScript. `declare enum/namespace/function/class` wrap these same
+    # nodes in an `ambient_declaration`, so they are covered too.
+    "enum_declaration",    # enum parseInt {}       (members are property_identifier)
+    "internal_module",     # namespace parseInt {}
+    "module",              # module parseInt {}     (`declare module 'x'` names a string)
+    "function_signature",  # declare function parseInt(...): T;  / overload signatures
+}
+# TS class names are `type_identifier`; other type_identifiers (interfaces,
+# type aliases, annotations) are type-only and never shadow a value.
+_CLASS_NAME_PARENTS = {"class_declaration", "abstract_class_declaration", "class"}
+_NAMESPACE_TYPES = {"internal_module", "module"}
+_IMPORT_BINDING_PARENTS = {"import_specifier", "namespace_import", "import_clause", "import_require_clause"}
+
+
+def _is_field(parent: Node, field: str, node: Node) -> bool:
+    child = parent.child_by_field_name(field)
+    return child is not None and child.start_byte == node.start_byte and child.end_byte == node.end_byte
+
+
+def _is_binding_or_assignment_target(node: Node) -> bool:
+    """True if this name node is declared, bound or assigned here (as
+    opposed to read). `node` is an `identifier`, a
+    `shorthand_property_identifier_pattern` (always a binding), or a
+    `type_identifier` -- which counts only as the name of a TypeScript class
+    declaration/expression; interface, type-alias and annotation names are
+    type-only and never bind a value. Errs towards True: a false "binding"
+    only costs trust in a built-in (a possible false positive), never a
+    missed finding."""
+    if node.type == "shorthand_property_identifier_pattern":
+        return True  # only ever appears inside binding/assignment patterns
+    parent = node.parent
+    if parent is None:
+        return False
+    pt = parent.type
+    if node.type == "type_identifier":
+        return pt in _CLASS_NAME_PARENTS and _is_field(parent, "name", node)
+    if pt in ("nested_identifier", "member_expression"):
+        return _is_dotted_namespace_root(node)
+    if pt in ("object_pattern", "array_pattern", "rest_pattern", "formal_parameters"):
+        return True
+    if pt in _IMPORT_BINDING_PARENTS:
+        return True
+    if pt == "pair_pattern":
+        return _is_field(parent, "value", node)
+    if pt in ("assignment_pattern", "object_assignment_pattern") or pt in _ASSIGNMENT_TYPES:
+        return _is_field(parent, "left", node)
+    if pt in _DECLARATION_NAME_PARENTS:
+        return _is_field(parent, "name", node)
+    if pt in ("required_parameter", "optional_parameter"):
+        return _is_field(parent, "pattern", node)
+    if pt in ("arrow_function", "catch_clause"):
+        return _is_field(parent, "parameter", node)
+    if pt == "for_in_statement":
+        return _is_field(parent, "left", node)
+    return False
+
+
+def _is_dotted_namespace_root(node: Node) -> bool:
+    """`namespace parseInt.Inner {}` declares the value `parseInt`. The name is
+    a nested_identifier whose leftmost segment is the declared binding (deeper
+    names nest it in member_expression nodes: `A.B.C`).
+
+    Only that root segment is an `identifier`; every later segment is a
+    `property_identifier` (`namespace A.parseInt {}` declares `A`, and
+    `parseInt` is a property of it), and the caller only treats identifiers
+    as bindings, so reaching a namespace name from an identifier means it is
+    the root."""
+    current = node
+    while current.parent is not None and current.parent.type == "member_expression":
+        current = current.parent
+    nested = current.parent
+    if nested is None or nested.type != "nested_identifier":
+        return False
+    owner = nested.parent
+    return owner is not None and owner.type in _NAMESPACE_TYPES and _is_field(owner, "name", nested)
+
+
+def find_shadowed_builtins(pf: ParsedFile) -> frozenset[str]:
+    """Names of guarded built-ins (`Number`, `parseInt`, `String`, `window`,
+    ...) that this file declares, binds or reassigns anywhere.
+
+    TEMPORARY, FILE-WIDE and CONSERVATIVE (P1 phase 2A): with no scope
+    resolution yet, a binding of `parseInt` *anywhere* in the file -- even a
+    parameter of an unrelated function -- stops `parseInt(...)` from being
+    trusted as a coercion *everywhere* in the file. That can only cause
+    false positives (a real built-in call not trusted), never a missed
+    finding. Phase 3's scope tree replaces this with per-reference binding
+    resolution.
+
+    Also catches reassignment through a global object or namespace:
+    `Number = f`, `Number.parseInt = f`, `window.parseInt = f`,
+    `globalThis.Number.parseInt = f`. Not caught (documented limitation):
+    computed or reflective writes such as `window['parseInt'] = f` or
+    `Object.defineProperty(window, 'parseInt', ...)`.
+    """
+    # Only occurrences of a guarded name can shadow it, so instead of walking
+    # the whole tree we find whole-word occurrences in the source bytes and
+    # inspect just the node at each one (cost scales with the number of
+    # occurrences, not the file size). Matches inside strings/comments or
+    # inside longer names resolve to other nodes / other text and are skipped.
+    tree_root = pf.root
+    shadowed: set[str] = set()
+    for match in _GUARDED_NAME_RE.finditer(pf.source, tree_root.start_byte, tree_root.end_byte):
+        node = tree_root.descendant_for_byte_range(match.start(), match.end())
+        if node is None or node.start_byte != match.start() or node.end_byte != match.end():
+            continue
+        name = match.group().decode("ascii")
+        t = node.type
+        if (t in ("identifier", "shorthand_property_identifier_pattern", "type_identifier")
+                and _is_binding_or_assignment_target(node)):
+            shadowed.add(name)
+            continue
+        if t in ("identifier", "property_identifier"):
+            target = _reassigned_builtin(node, pf)
+            if target is not None:
+                shadowed.add(target)
+    return frozenset(shadowed)
+
+
+_GUARDED_NAME_RE = re.compile(
+    rb"(?<![\w$])(?:" + b"|".join(re.escape(n.encode()) for n in sorted(GUARDED_BUILTIN_NAMES)) + rb")(?![\w$])")
+
+
+def _reassigned_builtin(node: Node, pf: ParsedFile) -> str | None:
+    """If `node` lies on the member chain written by an assignment --
+    `Number.parseInt = f`, `window.parseInt = f`, `globalThis.Number.parseInt
+    = f` -- return the guarded built-in that write replaces."""
+    top = node
+    while top.parent is not None and top.parent.type == "member_expression":
+        top = top.parent
+    parent = top.parent
+    if top is node or parent is None or parent.type not in _ASSIGNMENT_TYPES or not _is_field(parent, "left", top):
+        return None
+    segments: list[str] = []
+    current: Node | None = top
+    while current is not None and current.type == "member_expression":
+        prop = current.child_by_field_name("property")
+        segments.append(pf.text(prop) if prop is not None else "")
+        current = current.child_by_field_name("object")
+    if current is None or current.type != "identifier":
+        return None
+    segments.append(pf.text(current))
+    segments.reverse()  # root first: ["window", "parseInt"]
+    target = segments[1] if segments[0] in GLOBAL_OBJECT_NAMES else segments[0]
+    return target if target in GUARDED_BUILTIN_NAMES else None
+
+
 class FunctionTaintAnalyzer:
     """Runs one taint-tracking pass over a single function/module scope."""
 
-    def __init__(self, pf: ParsedFile, file_relpath: str, path_cache: PathCache | None = None):
+    def __init__(self, pf: ParsedFile, file_relpath: str, path_cache: PathCache | None = None,
+                 shadowed_builtins: frozenset[str] | None = None):
         self.pf = pf
         self.file_relpath = file_relpath
         self._path_cache: PathCache = path_cache if path_cache is not None else {}
-        self.tainted: set[str] = set()
-        self.taint_origin: dict[str, str] = {}
+        # Variable name -> class-specific taint. Absent means clean.
+        self.taint: dict[str, Taint] = {}
+        # Built-ins not trusted in this file (computed once per file by
+        # analyze_file; computed here when constructed directly).
+        self._shadowed: frozenset[str] = (
+            shadowed_builtins if shadowed_builtins is not None else find_shadowed_builtins(pf))
         self.findings: list[Finding] = []
         # Assignment nodes already applied as part of an enclosing chain
         # (`a = b = c = v`); the walker skips re-applying them.
         self._applied_assignments: set[tuple[int, int]] = set()
-        # Work counter: expression nodes examined by `_expr_is_tainted` plus
+        # Work counter: expression nodes examined by `_expr_taint` plus
         # assignment-chain links collected by `_apply_assignment_chain`. Lets
         # tests assert linear-time behaviour without wall-clock timing.
         self.eval_node_visits: int = 0
@@ -173,94 +358,220 @@ class FunctionTaintAnalyzer:
     def _path(self, node: Node | None) -> str:
         return flatten_path(node, self.pf, self._path_cache)
 
-    def _expr_is_tainted(self, node: Node | None) -> tuple[bool, str]:
-        """Return (is_tainted, description of the first taint origin found).
+    # Backward-compatible views of the taint state (read-only).
 
-        Implemented as an explicit depth-first worklist rather than recursion
-        so that deeply nested expressions (e.g. thousands of `+` operands in
-        generated/minified code) cannot raise RecursionError. Children are
-        pushed in reverse so they are visited left-to-right, which preserves
-        the "first tainted operand wins" description of the old recursive
-        version.
+    @property
+    def tainted(self) -> set[str]:
+        """Names currently live for at least one vulnerability class."""
+        return {name for name, t in self.taint.items() if t.live}
+
+    @property
+    def taint_origin(self) -> dict[str, str]:
+        return {name: t.first_live_origin() for name, t in self.taint.items() if t.live}
+
+    def _expr_taint(self, node: Node | None) -> Taint:
+        """Class-specific taint of the value of `node`.
+
+        Single left-to-right pass with an explicit frame stack (no recursion,
+        so deeply nested expressions cannot raise RecursionError). Each frame
+        is one non-leaf node: it folds its children's results into an
+        accumulator according to its mode (plain join, unknown call,
+        coercion, or a preserving method/function) and hands the finished
+        value to its parent. Every node is visited at most once.
+
+        Short-circuit: once a frame's accumulator is live for every class it
+        cannot change any more (that is the top value, and every mode maps it
+        to a fixed result), so its remaining children are skipped -- the
+        same "first tainted operand wins" early exit as before, for raw taint.
         """
-        stack: list[Node] = [node] if node is not None else []
+        if node is None:
+            return CLEAN
+        self.eval_node_visits += 1
+        plan = self._plan(node)
+        if type(plan) is Taint:
+            return plan
+        stack: list[list] = [plan]
+        all_live = labels.ALL_CLASSES
         while stack:
-            current = stack.pop()
-            self.eval_node_visits += 1
+            frame = stack[-1]
+            children = frame[1]
+            i = frame[2]
+            if i < len(children) and frame[3].live != all_live:
+                frame[2] = i + 1
+                self.eval_node_visits += 1
+                child_plan = self._plan(children[i])
+                if type(child_plan) is Taint:
+                    frame[3] = self._contribute(frame, i, child_plan)
+                else:
+                    stack.append(child_plan)
+                continue
+            stack.pop()
+            value = self._finish(frame)
+            if not stack:
+                return value
+            parent = stack[-1]
+            parent[3] = self._contribute(parent, parent[2] - 1, value)
+        return CLEAN  # unreachable
+
+    # A frame is [mode, children, next_child_index, accumulator, extra].
+
+    def _plan(self, node: Node):
+        """A leaf `Taint`, or a new frame for a node whose value depends on
+        its children."""
+        t = node.type
+
+        if t in ("identifier", "shorthand_property_identifier"):
+            # `shorthand_property_identifier` is the `url` in `{ url }`:
+            # a read of the variable `url`, not just a property name.
+            return self.taint.get(self.pf.text(node), CLEAN)
+
+        if t == "assignment_expression":
+            # The value of `a = v` is `v`; the old value of `a` is
+            # overwritten and must not contribute taint.
+            right = node.child_by_field_name("right")
+            return [_JOIN, [right], 0, CLEAN, None] if right is not None else CLEAN
+
+        if t in ("member_expression", "subscript_expression"):
+            path = self._path(node)
+            src = _match_source(path)
+            if src:
+                return labels.source(f"{src.description} (`{path}`)")
+            # Member access / indexing keeps the object's taint (including its
+            # sanitized state). The index of a subscript is not data.
+            obj = node.child_by_field_name("object")
+            return [_JOIN, [obj], 0, CLEAN, None] if obj is not None else CLEAN
+
+        if t == "call_expression":
+            return self._plan_call(node)
+
+        if t == "new_expression":
+            # A constructor is an unknown call: its result may contain its
+            # arguments, but no sanitization carried by them survives.
+            children = node.named_children
+            return [_UNKNOWN_CALL, children, 0, CLEAN, None] if children else CLEAN
+
+        if t == "template_string":
+            subs = [c.named_children[0] for c in node.named_children
+                    if c.type == "template_substitution" and c.named_children]
+            return [_JOIN, subs, 0, CLEAN, None] if subs else CLEAN
+
+        if t in _LITERAL_NODE_TYPES:
+            return CLEAN
+
+        if t in FUNCTION_NODE_TYPES:
+            # A function *value* is not tainted data just because its body
+            # mentions a tainted variable (`setTimeout(() => log(x))`).
+            # Its body is analyzed as its own scope.
+            return CLEAN
+
+        # binary_expression, parenthesized_expression and every node type we
+        # don't special-case (ternaries, spreads, arrays, objects, await, TS
+        # wrappers, compound assignment, ...): the value may be (or
+        # contain) any child, so join them. Data movement keeps sanitization.
+        children = node.named_children
+        return [_JOIN, children, 0, CLEAN, None] if children else CLEAN
+
+    def _plan_call(self, node: Node):
+        path = self._path(node)
+        src = _match_source(path)
+        if src:
+            return labels.source(f"{src.description} (`{path}`)")
+
+        callee = node.child_by_field_name("function")
+        args_node = node.child_by_field_name("arguments")
+        args = list(args_node.named_children) if args_node is not None else []
+
+        builtin = self._trusted_builtin_path(callee)
+        if builtin is not None:
+            coercion = _COERCION_BY_PATH.get(builtin)
+            if coercion is not None:
+                return [_COERCE, args, 0, CLEAN, coercion] if args else CLEAN
+            if any(builtin in fns for fns in PRESERVING_FUNCTIONS.values()):
+                return [_PRESERVE_FUNCTION, args, 0, CLEAN, builtin] if args else CLEAN
+
+        if callee is not None and callee.type == "member_expression":
+            receiver = callee.child_by_field_name("object")
+            prop = callee.child_by_field_name("property")
+            method = self.pf.text(prop) if prop is not None else ""
+            children = ([receiver] if receiver is not None else []) + args
+            if method in _ALL_PRESERVING_METHODS and (
+                    method not in RADIX_RESTRICTED_METHODS or self._radix_is_inert(args)):
+                return [_PRESERVE_METHOD, children, 0, CLEAN, method]
+            # A method call on a tainted receiver returns tainted data
+            # (`s.trim()`, `s.split(",")`, ...): the receiver is joined like
+            # an argument, and any sanitization it carried is lost.
+            return [_UNKNOWN_CALL, children, 0, CLEAN, None] if children else CLEAN
+
+        return [_UNKNOWN_CALL, args, 0, CLEAN, None] if args else CLEAN
+
+    def _contribute(self, frame: list, child_index: int, value: Taint) -> Taint:
+        """Fold one child's value into the frame's accumulator."""
+        mode, acc = frame[0], frame[3]
+        if value.is_clean:
+            return acc
+        if mode == _JOIN:
+            return labels.join(acc, value)
+        if mode == _PRESERVE_METHOD and child_index == 0:
+            method = frame[4]
+            return labels.join(acc, labels.preserve(
+                value, lambda kind: method in PRESERVING_METHODS.get(kind, ())))
+        if mode == _PRESERVE_FUNCTION and child_index == 0:
+            fn = frame[4]
+            return labels.join(acc, labels.preserve(
+                value, lambda kind: fn in PRESERVING_FUNCTIONS.get(kind, ())))
+        # Unknown call (any operand), coercion input, and the *arguments* of
+        # a known operation: sanitization does not survive.
+        return labels.join(acc, labels.restore(value))
+
+    @staticmethod
+    def _finish(frame: list) -> Taint:
+        if frame[0] == _COERCE:
+            kind, mask = frame[4]
+            return labels.coerce(frame[3], kind, mask)
+        return frame[3]
+
+    def _trusted_builtin_path(self, callee: Node | None) -> str | None:
+        """The built-in a callee names, if it is one we may trust: an exact
+        identifier/member path (no calls, no computed members), optionally
+        behind a global object (`window.parseInt`), whose root names are not
+        shadowed or reassigned in this file. Returns the path without the
+        global prefix (`parseInt`), or None."""
+        if callee is None:
+            return None
+        current: Node | None = callee
+        while current is not None:
             t = current.type
+            if t == "identifier":
+                break
+            if t == "member_expression":
+                prop = current.child_by_field_name("property")
+                if prop is None or prop.type != "property_identifier":
+                    return None
+                current = current.child_by_field_name("object")
+            elif t in _TRANSPARENT_TYPES and current.named_children:
+                current = current.named_children[0]
+            else:
+                return None
+        if current is None:
+            return None
+        segments = self._path(callee).split(".")
+        if segments[0] in GLOBAL_OBJECT_NAMES and len(segments) > 1:
+            if segments[0] in self._shadowed:
+                return None
+            segments = segments[1:]
+        if segments[0] in self._shadowed:
+            return None
+        return ".".join(segments)
 
-            if t == "assignment_expression":
-                # The value of `a = v` is `v`; the old value of `a` is
-                # overwritten and must not contribute taint.
-                right = current.child_by_field_name("right")
-                if right is not None:
-                    stack.append(right)
-                continue
-
-            if t in ("identifier", "shorthand_property_identifier"):
-                # `shorthand_property_identifier` is the `url` in `{ url }`:
-                # a read of the variable `url`, not just a property name.
-                name = self.pf.text(current)
-                if name in self.tainted:
-                    return True, self.taint_origin.get(name, f"tainted variable `{name}`")
-                continue
-
-            if t in ("member_expression", "subscript_expression"):
-                path = self._path(current)
-                src = _match_source(path)
-                if src:
-                    return True, f"{src.description} (`{path}`)"
-                obj = current.child_by_field_name("object")
-                if obj is not None:
-                    stack.append(obj)
-                continue
-
-            if t == "call_expression":
-                path = self._path(current)
-                src = _match_source(path)
-                if src:
-                    return True, f"{src.description} (`{path}`)"
-                callee_short = path.rsplit(".", 1)[-1] if path else ""
-                if callee_short in _COERCION_CALLS:
-                    # Coercing to a number/bool is treated as a taint boundary
-                    # for injection-style bugs (still worth revisiting for
-                    # e.g. prototype pollution).
-                    continue
-                pending: list[Node] = []
-                # A method call on a tainted receiver returns tainted data
-                # (`s.trim()`, `s.toLowerCase()`, `s.split(",")`, ...).
-                callee = current.child_by_field_name("function")
-                if callee is not None and callee.type == "member_expression":
-                    receiver = callee.child_by_field_name("object")
-                    if receiver is not None:
-                        pending.append(receiver)
-                args_node = current.child_by_field_name("arguments")
-                if args_node is not None:
-                    pending.extend(args_node.named_children)
-                stack.extend(reversed(pending))
-                continue
-
-            if t == "template_string":
-                subs = [c.named_children[0] for c in current.named_children
-                        if c.type == "template_substitution" and c.named_children]
-                stack.extend(reversed(subs))
-                continue
-
-            if t in _LITERAL_NODE_TYPES:
-                continue
-
-            if t in FUNCTION_NODE_TYPES:
-                # A function *value* is not tainted data just because its body
-                # mentions a tainted variable (`setTimeout(() => log(x))`).
-                # Its body is analyzed as its own scope.
-                continue
-
-            # binary_expression, parenthesized_expression and every node type
-            # we don't special-case (ternaries, spreads, arrays, objects,
-            # await, TS `as`/non-null, new, ...): propagate if ANY named child
-            # is tainted.
-            stack.extend(reversed(current.named_children))
-        return False, ""
+    def _radix_is_inert(self, args: list[Node]) -> bool:
+        """`toString()` / `toString(2..10)`: decimal-or-lower radix output has
+        no letters. Any other radix (or a non-literal one) can spell words."""
+        if not args:
+            return True
+        if len(args) == 1 and args[0].type == "number":
+            text = self.pf.text(args[0])
+            return text.isdigit() and 2 <= int(text) <= 10
+        return False
 
     # -- sink checks -------------------------------------------------------
 
@@ -286,8 +597,10 @@ class FunctionTaintAnalyzer:
         for idx in indices:
             if idx >= len(args):
                 continue
-            tainted, desc = self._expr_is_tainted(args[idx])
-            if tainted:
+            value = self._expr_taint(args[idx])
+            if value.is_live_for(sink.vuln_class):
+                # Cite the input that is live for *this* class.
+                desc = value.origin_for(sink.vuln_class)
                 self.findings.append(Finding(
                     rule_id=f"taint.{sink.vuln_class.name.lower()}",
                     vuln_class=sink.vuln_class,
@@ -313,7 +626,7 @@ class FunctionTaintAnalyzer:
         return _match_property_sink(self.pf.text(prop_node))
 
     def _check_property_assignment_sink(self, assign_node: Node, left: Node, right: Node | None,
-                                        taint: tuple[bool, str] | None = None):
+                                        taint: Taint | None = None):
         """Report `el.innerHTML = <tainted>`. ``taint`` is the already-computed
         taint of the assigned value (assignment chains evaluate it once); when
         omitted, ``right`` is evaluated here."""
@@ -323,9 +636,9 @@ class FunctionTaintAnalyzer:
         if taint is None:
             if right is None:
                 return
-            taint = self._expr_is_tainted(right)
-        tainted, desc = taint
-        if tainted:
+            taint = self._expr_taint(right)
+        if taint.is_live_for(sink.vuln_class):
+            desc = taint.origin_for(sink.vuln_class)
             self.findings.append(Finding(
                 rule_id=f"taint.{sink.vuln_class.name.lower()}",
                 vuln_class=sink.vuln_class,
@@ -349,33 +662,34 @@ class FunctionTaintAnalyzer:
         """
         if name_node is None or name_node.type != "identifier" or value_node is None:
             return
-        tainted, desc = self._expr_is_tainted(value_node)
+        value = self._expr_taint(value_node)
         if augmented:
-            if tainted:
-                self._taint_weak(self.pf.text(name_node), desc)
+            self._taint_weak(self.pf.text(name_node), value)
         else:
-            self._bind(self.pf.text(name_node), tainted, desc)
+            self._bind(self.pf.text(name_node), value)
 
     # -- binding primitives ----------------------------------------------
     # Every write to the taint state goes through these two methods, so the
-    # storage (currently a flat per-scope name set) can be replaced by real
+    # storage (currently a flat per-scope name map) can be replaced by real
     # lexical bindings without touching the callers.
 
-    def _bind(self, name: str, tainted: bool, desc: str):
-        """Strong update: the variable now holds exactly this value."""
-        if tainted:
-            self.tainted.add(name)
-            self.taint_origin[name] = desc
+    def _bind(self, name: str, value: Taint):
+        """Strong update for a *definite* sequential assignment: the variable
+        now holds exactly this value. A sanitized or clean value replaces an
+        earlier raw one (and vice versa) -- nothing is carried over."""
+        if value.is_clean:
+            self.taint.pop(name, None)
         else:
-            self.tainted.discard(name)
-            self.taint_origin.pop(name, None)
+            self.taint[name] = value
 
-    def _taint_weak(self, name: str, desc: str):
-        """Weak update: add taint but never clear it, keeping the first origin.
-        Used for augmented assignment and for stores into part of an object."""
-        if name not in self.tainted:
-            self.taint_origin[name] = desc
-        self.tainted.add(name)
+    def _taint_weak(self, name: str, value: Taint):
+        """Weak update (join): the variable may now hold the old value or the
+        new one, or a combination (compound assignment `s += v`, a store into
+        one field of an object). Live taint is never cleared by a sanitized
+        or clean write; first origins are kept."""
+        if value.is_clean:
+            return
+        self.taint[name] = labels.join(self.taint.get(name, CLEAN), value)
 
     # -- destructuring / stores -----------------------------------------------
 
@@ -417,7 +731,7 @@ class FunctionTaintAnalyzer:
             return current
         return None
 
-    def _record_store(self, target: Node, value_tainted: bool, desc: str):
+    def _record_store(self, target: Node, value: Taint):
         """`o.x = v` / `o[k] = v`. Field-insensitive: a tainted store taints
         the whole root object `o` (weak update -- a safe store never clears
         it, since other fields may still hold tainted data).
@@ -425,16 +739,19 @@ class FunctionTaintAnalyzer:
         Exception: a store into a sink property (`el.innerHTML = v`) does not
         taint the receiver. The danger is reported at the sink itself; the
         element object does not become attacker-controlled data, and tainting
-        it made every later read of `el.id` / `el.value` a false positive."""
-        if not value_tainted:
+        it made every later read of `el.id` / `el.value` a false positive.
+
+        A sanitized value is joined too, so the object carries its sanitized
+        state; a live value already in the object stays live (join)."""
+        if value.is_clean:
             return
         if self._property_sink_for(target) is not None:
             return
         root = self._store_root(target)
         if root is not None:
-            self._taint_weak(self.pf.text(root), desc)
+            self._taint_weak(self.pf.text(root), value)
 
-    def _bind_pattern(self, pattern: Node, value_node: Node | None, *, tainted_desc: tuple[bool, str] | None = None):
+    def _bind_pattern(self, pattern: Node, value_node: Node | None, *, taint: Taint | None = None):
         """Bind every name in a destructuring pattern from `value_node`.
 
         Field-insensitive: if the value is tainted, every bound name is
@@ -453,44 +770,43 @@ class FunctionTaintAnalyzer:
         Iterative worklist: deeply nested patterns cannot exhaust Python's
         recursion limit.
         """
-        if tainted_desc is None:
+        if taint is None:
             if value_node is None:
                 return
-            tainted_desc = self._expr_is_tainted(value_node)
+            taint = self._expr_taint(value_node)
         root_path = self._access_path(value_node) if value_node is not None else None
 
-        # (pattern node, tainted, origin description, access path or None)
-        work: list[tuple[Node, bool, str, str | None]] = [(pattern, *tainted_desc, root_path)]
+        # (pattern node, taint, access path or None)
+        work: list[tuple[Node, Taint, str | None]] = [(pattern, taint, root_path)]
 
-        def child_state(tainted: bool, desc: str, path: str | None, key: str | None):
-            """Taint of `<value>.<key>` given the taint of `<value>`."""
+        def child_state(value: Taint, path: str | None, key: str | None) -> tuple[Taint, str | None]:
+            """Taint of `<value>.<key>` given the taint of `<value>`
+            (field-insensitive), plus the virtual source `<path>.<key>`."""
             child_path = f"{path}.{key}" if path is not None and key is not None else None
-            if tainted:
-                return True, desc, child_path
-            if child_path is not None:
+            if child_path is not None and value.live != labels.ALL_CLASSES:
                 src = _match_source(child_path)
                 if src:
-                    return True, f"{src.description} (`{child_path}`)", child_path
-            return False, "", child_path
+                    value = labels.join(value, labels.source(f"{src.description} (`{child_path}`)"))
+            return value, child_path
 
         while work:
-            node, tainted, desc, path = work.pop()
+            node, value, path = work.pop()
             t = node.type
 
             if t in ("identifier", "shorthand_property_identifier_pattern"):
-                self._bind(self.pf.text(node), tainted, desc)
+                self._bind(self.pf.text(node), value)
 
             elif t == "object_pattern":
                 for child in reversed(node.named_children):
                     if child.type == "shorthand_property_identifier_pattern":
-                        work.append((child, *child_state(tainted, desc, path, self.pf.text(child))))
+                        work.append((child, *child_state(value, path, self.pf.text(child))))
                     elif child.type == "pair_pattern":
                         key_node = child.child_by_field_name("key")
                         value_pat = child.child_by_field_name("value")
                         if value_pat is None:
                             continue
                         key = self._pattern_key(key_node)
-                        work.append((value_pat, *child_state(tainted, desc, path, key)))
+                        work.append((value_pat, *child_state(value, path, key)))
                     elif child.type == "object_assignment_pattern":
                         # `{ a = dflt }`: compute the slot's own state now (it
                         # depends only on the value), but defer the default to
@@ -500,30 +816,29 @@ class FunctionTaintAnalyzer:
                         if left is None:
                             continue
                         key = self.pf.text(left) if left.type == "shorthand_property_identifier_pattern" else None
-                        work.append((child, *child_state(tainted, desc, path, key)))
+                        work.append((child, *child_state(value, path, key)))
                     elif child.type == "rest_pattern" and child.named_children:
                         # `...rest` holds the remaining own properties of the value.
-                        work.append((child.named_children[0], tainted, desc, None))
+                        work.append((child.named_children[0], value, None))
 
             elif t == "array_pattern":
                 # Elements of a tainted iterable are tainted. Index access adds no
                 # path segment (`process.argv[2]` flattens to `process.argv`), so
                 # elements keep the parent's access path.
                 for child in reversed(node.named_children):
-                    work.append((child, tainted, desc, path))
+                    work.append((child, value, path))
 
             elif t == "rest_pattern" and node.named_children:
-                work.append((node.named_children[0], tainted, desc, path))
+                work.append((node.named_children[0], value, path))
 
             elif t in ("assignment_pattern", "object_assignment_pattern"):
                 left = node.child_by_field_name("left")
                 if left is not None:
-                    d_tainted, d_desc = self._with_default(tainted, desc, node.child_by_field_name("right"))
-                    work.append((left, d_tainted, d_desc, path))
+                    work.append((left, self._with_default(value, node.child_by_field_name("right")), path))
 
             elif t in ("member_expression", "subscript_expression"):
                 # Assignment destructuring into a property: `({ a: o.p } = r)`.
-                self._record_store(node, tainted, desc)
+                self._record_store(node, value)
 
             # Anything else (e.g. TS-only pattern wrappers) is left unbound.
 
@@ -548,11 +863,12 @@ class FunctionTaintAnalyzer:
                     return text
         return None
 
-    def _with_default(self, tainted: bool, desc: str, default_node: Node | None) -> tuple[bool, str]:
-        """Taint of a destructured slot with a default value: either may supply it."""
-        if tainted or default_node is None:
-            return tainted, desc
-        return self._expr_is_tainted(default_node)
+    def _with_default(self, value: Taint, default_node: Node | None) -> Taint:
+        """Taint of a destructured slot with a default value: either may
+        supply it, so the result is the join of both."""
+        if default_node is None or value.live == labels.ALL_CLASSES:
+            return value
+        return labels.join(value, self._expr_taint(default_node))
 
     def _record_for_in(self, node: Node):
         """`for (left of right)` / `for (left in right)`: the loop variable
@@ -563,18 +879,18 @@ class FunctionTaintAnalyzer:
         right = node.child_by_field_name("right")
         if left is None or right is None:
             return
-        tainted, desc = self._expr_is_tainted(right)
-        if tainted:
+        value = self._expr_taint(right)
+        if not value.is_clean:
             op = node.child_by_field_name("operator")
             kind = "key" if op is not None and op.type == "in" else "element"
-            desc = f"{kind} of {desc}"
+            value = labels.map_origins(value, lambda desc: f"{kind} of {desc}")
         if left.type == "identifier":
-            self._bind(self.pf.text(left), tainted, desc)
+            self._bind(self.pf.text(left), value)
         elif left.type in ("member_expression", "subscript_expression"):
-            self._record_store(left, tainted, desc)
+            self._record_store(left, value)
         else:
             # Element/key of `right`: no extra access-path segment applies.
-            self._bind_pattern(left, None, tainted_desc=(tainted, desc))
+            self._bind_pattern(left, None, taint=value)
 
     # -- assignments -------------------------------------------------------
 
@@ -606,7 +922,7 @@ class FunctionTaintAnalyzer:
             current = right
         value_node = current  # innermost right-hand side (None on parse errors)
 
-        taint = self._expr_is_tainted(value_node) if value_node is not None else (False, "")
+        taint = self._expr_taint(value_node) if value_node is not None else CLEAN
         # Value node usable for destructuring access paths; only valid while
         # every link so far passed the value through unchanged (plain `=`).
         path_value: Node | None = value_node
@@ -622,20 +938,20 @@ class FunctionTaintAnalyzer:
 
             if left.type in ("member_expression", "subscript_expression"):
                 self._check_property_assignment_sink(link, left, None, taint=incoming)
-                self._record_store(left, *incoming)
+                self._record_store(left, incoming)
             elif left.type in ("object_pattern", "array_pattern"):
-                self._bind_pattern(left, path_value, tainted_desc=incoming)
+                self._bind_pattern(left, path_value, taint=incoming)
             elif left.type == "identifier":
                 if augmented:
-                    if incoming[0]:
-                        self._taint_weak(self.pf.text(left), incoming[1])
+                    self._taint_weak(self.pf.text(left), incoming)  # old op new
                 else:
-                    self._bind(self.pf.text(left), *incoming)
+                    self._bind(self.pf.text(left), incoming)       # definite replace
 
             if augmented:
-                # `t op= v` evaluates to (old t) op v.
-                if not incoming[0]:
-                    taint = self._expr_is_tainted(left)
+                # `t op= v` evaluates to (old t) op v. The target has just
+                # been joined with `incoming`, so reading it back gives that.
+                if incoming.live != labels.ALL_CLASSES:
+                    taint = labels.join(incoming, self._expr_taint(left))
                 path_value = None
 
     # -- driver --------------------------------------------------------
@@ -705,7 +1021,8 @@ def collect_scope_roots(root: Node) -> list[Node]:
 def analyze_file(pf: ParsedFile, file_relpath: str) -> list[Finding]:
     findings: list[Finding] = []
     path_cache: PathCache = {}  # shared by every scope of this file
+    shadowed = find_shadowed_builtins(pf)  # one O(n) pass per file
     for scope_root in collect_scope_roots(pf.root):
-        analyzer = FunctionTaintAnalyzer(pf, file_relpath, path_cache)
+        analyzer = FunctionTaintAnalyzer(pf, file_relpath, path_cache, shadowed_builtins=shadowed)
         findings.extend(analyzer.analyze(scope_root))
     return findings
