@@ -36,7 +36,7 @@ actually work under the hood.
 ## Installation
 
 ```bash
-git clone <https://github.com/vighnesh-rc/sast-tool> sast-tool
+git clone https://github.com/vighnesh-rc/sast-tool.git sast-tool
 cd sast-tool
 python3 -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
