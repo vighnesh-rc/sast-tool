@@ -30,22 +30,26 @@ import re
 
 from tree_sitter import Node
 
-from sast.models import Finding
-from sast.parser import ParsedFile
+from sast.models import Finding, VulnClass
+from sast.parser import ParsedFile, ancestors
 from sast.rules.sinks_sources import (
     COERCIONS,
     GLOBAL_OBJECT_NAMES,
     GUARDED_BUILTIN_NAMES,
     PRESERVING_FUNCTIONS,
     PRESERVING_METHODS,
+    PROVENANCE_SINKS,
+    QUERY_CONFIG_SHAPES,
     RADIX_RESTRICTED_METHODS,
     SINKS,
     SOURCES,
+    SQL_FRAGMENT_BUILDERS,
     SinkDef,
     SourceDef,
 )
 from sast.taint import labels
 from sast.taint.labels import CLEAN, Taint
+from sast.taint.origins import Origins, resolve_origins
 
 FUNCTION_NODE_TYPES = {
     "function_declaration",
@@ -61,6 +65,9 @@ FUNCTION_NODE_TYPES = {
 _COERCION_BY_PATH: dict[str, tuple[str, int]] = {
     p: (c.kind, labels.class_mask(c.neutralizes)) for c in COERCIONS for p in c.paths
 }
+
+# Config-object text values that are not string-like (see _query_config_text).
+_NON_STRING_TEXT_TYPES = FUNCTION_NODE_TYPES | {"object", "class"}
 
 _ALL_PRESERVING_METHODS: frozenset[str] = frozenset().union(*PRESERVING_METHODS.values())
 
@@ -83,6 +90,14 @@ _TS_WRAPPER_TYPES = {"as_expression", "non_null_expression", "satisfies_expressi
 # Node types that are transparent for access-path purposes: they neither add
 # a path segment nor change which object is being accessed.
 _TRANSPARENT_TYPES = {"parenthesized_expression"} | _TS_WRAPPER_TYPES
+
+
+def _unwrap_transparent(node: Node | None) -> Node | None:
+    """Strip parentheses and TS wrappers (`as`, `!`, `satisfies`); comments
+    inside parentheses are skipped. Iterative."""
+    while node is not None and node.type in _TRANSPARENT_TYPES:
+        node = next((c for c in node.named_children if c.type != "comment"), None)
+    return node
 
 
 def flatten_path(node: Node | None, pf: ParsedFile, cache: PathCache | None = None) -> str:
@@ -202,7 +217,7 @@ def _is_field(parent: Node, field: str, node: Node) -> bool:
     return child is not None and child.start_byte == node.start_byte and child.end_byte == node.end_byte
 
 
-def _is_binding_or_assignment_target(node: Node) -> bool:
+def _is_binding_or_assignment_target(node: Node, root: Node) -> bool:
     """True if this name node is declared, bound or assigned here (as
     opposed to read). `node` is an `identifier`, a
     `shorthand_property_identifier_pattern` (always a binding), or a
@@ -210,7 +225,7 @@ def _is_binding_or_assignment_target(node: Node) -> bool:
     declaration/expression; interface, type-alias and annotation names are
     type-only and never bind a value. Errs towards True: a false "binding"
     only costs trust in a built-in (a possible false positive), never a
-    missed finding."""
+    missed finding. `root` is the tree's root node (see _is_dotted_namespace_root)."""
     if node.type == "shorthand_property_identifier_pattern":
         return True  # only ever appears inside binding/assignment patterns
     parent = node.parent
@@ -220,7 +235,7 @@ def _is_binding_or_assignment_target(node: Node) -> bool:
     if node.type == "type_identifier":
         return pt in _CLASS_NAME_PARENTS and _is_field(parent, "name", node)
     if pt in ("nested_identifier", "member_expression"):
-        return _is_dotted_namespace_root(node)
+        return _is_dotted_namespace_root(node, root)
     if pt in ("object_pattern", "array_pattern", "rest_pattern", "formal_parameters"):
         return True
     if pt in _IMPORT_BINDING_PARENTS:
@@ -240,7 +255,7 @@ def _is_binding_or_assignment_target(node: Node) -> bool:
     return False
 
 
-def _is_dotted_namespace_root(node: Node) -> bool:
+def _is_dotted_namespace_root(node: Node, root: Node) -> bool:
     """`namespace parseInt.Inner {}` declares the value `parseInt`. The name is
     a nested_identifier whose leftmost segment is the declared binding (deeper
     names nest it in member_expression nodes: `A.B.C`).
@@ -249,14 +264,18 @@ def _is_dotted_namespace_root(node: Node) -> bool:
     `property_identifier` (`namespace A.parseInt {}` declares `A`, and
     `parseInt` is a property of it), and the caller only treats identifiers
     as bindings, so reaching a namespace name from an identifier means it is
-    the root."""
-    current = node
-    while current.parent is not None and current.parent.type == "member_expression":
-        current = current.parent
-    nested = current.parent
+    the root.
+
+    The chain is climbed through `ancestors(root, node)` (O(depth) in total)
+    rather than repeated `.parent` calls (O(depth) each), which made a deep
+    `parseInt.m0.m1. ... .mN` chain quadratic."""
+    parents = ancestors(root, node)  # node's parent, then its parent, ...
+    nested = next(parents, None)
+    while nested is not None and nested.type == "member_expression":
+        nested = next(parents, None)
     if nested is None or nested.type != "nested_identifier":
         return False
-    owner = nested.parent
+    owner = next(parents, None)
     return owner is not None and owner.type in _NAMESPACE_TYPES and _is_field(owner, "name", nested)
 
 
@@ -292,7 +311,7 @@ def find_shadowed_builtins(pf: ParsedFile) -> frozenset[str]:
         name = match.group().decode("ascii")
         t = node.type
         if (t in ("identifier", "shorthand_property_identifier_pattern", "type_identifier")
-                and _is_binding_or_assignment_target(node)):
+                and _is_binding_or_assignment_target(node, tree_root)):
             shadowed.add(name)
             continue
         if t in ("identifier", "property_identifier"):
@@ -309,12 +328,20 @@ _GUARDED_NAME_RE = re.compile(
 def _reassigned_builtin(node: Node, pf: ParsedFile) -> str | None:
     """If `node` lies on the member chain written by an assignment --
     `Number.parseInt = f`, `window.parseInt = f`, `globalThis.Number.parseInt
-    = f` -- return the guarded built-in that write replaces."""
+    = f` -- return the guarded built-in that write replaces.
+
+    The chain is climbed through `ancestors(pf.root, node)` (O(depth) in
+    total) rather than repeated `.parent` calls (O(depth) each), which made a
+    deep `parseInt.m0.m1. ... .mN` chain quadratic."""
     top = node
-    while top.parent is not None and top.parent.type == "member_expression":
-        top = top.parent
-    parent = top.parent
-    if top is node or parent is None or parent.type not in _ASSIGNMENT_TYPES or not _is_field(parent, "left", top):
+    climbed = False  # was `top is node`: the node is not inside a member chain
+    parents = ancestors(pf.root, node)  # node's parent, then its parent, ...
+    parent = next(parents, None)
+    while parent is not None and parent.type == "member_expression":
+        top = parent
+        climbed = True
+        parent = next(parents, None)
+    if not climbed or parent is None or parent.type not in _ASSIGNMENT_TYPES or not _is_field(parent, "left", top):
         return None
     segments: list[str] = []
     current: Node | None = top
@@ -334,7 +361,7 @@ class FunctionTaintAnalyzer:
     """Runs one taint-tracking pass over a single function/module scope."""
 
     def __init__(self, pf: ParsedFile, file_relpath: str, path_cache: PathCache | None = None,
-                 shadowed_builtins: frozenset[str] | None = None):
+                 shadowed_builtins: frozenset[str] | None = None, origins: Origins | None = None):
         self.pf = pf
         self.file_relpath = file_relpath
         self._path_cache: PathCache = path_cache if path_cache is not None else {}
@@ -344,6 +371,10 @@ class FunctionTaintAnalyzer:
         # analyze_file; computed here when constructed directly).
         self._shadowed: frozenset[str] = (
             shadowed_builtins if shadowed_builtins is not None else find_shadowed_builtins(pf))
+        # Recognised database API objects in this file (computed once per
+        # file by analyze_file; computed here when constructed directly).
+        self._origins: Origins = (
+            origins if origins is not None else resolve_origins(pf, _is_binding_or_assignment_target))
         self.findings: list[Finding] = []
         # Assignment nodes already applied as part of an enclosing chain
         # (`a = b = c = v`); the walker skips re-applying them.
@@ -497,12 +528,36 @@ class FunctionTaintAnalyzer:
             if method in _ALL_PRESERVING_METHODS and (
                     method not in RADIX_RESTRICTED_METHODS or self._radix_is_inert(args)):
                 return [_PRESERVE_METHOD, children, 0, CLEAN, method]
+            sql_index = self._sql_fragment_index(receiver, method, args_node, args)
+            if sql_index is not None:
+                # `knex.raw(sql, bindings)` on a recognised instance: the
+                # fragment's taint is its SQL text's; bindings are escaped.
+                # Otherwise an unknown call, as below.
+                children = ([receiver] if receiver is not None else []) + args[sql_index:sql_index + 1]
+                return [_UNKNOWN_CALL, children, 0, CLEAN, None] if children else CLEAN
             # A method call on a tainted receiver returns tainted data
             # (`s.trim()`, `s.split(",")`, ...): the receiver is joined like
             # an argument, and any sanitization it carried is lost.
             return [_UNKNOWN_CALL, children, 0, CLEAN, None] if children else CLEAN
 
         return [_UNKNOWN_CALL, args, 0, CLEAN, None] if args else CLEAN
+
+    def _sql_fragment_index(self, receiver: Node | None, method: str,
+                            args_node: Node | None, args: list[Node]) -> int | None:
+        """Index of the SQL-text argument when this call is a SQL-fragment
+        builder (SQL_FRAGMENT_BUILDERS) on a receiver the origin resolver
+        traces to the right package; None otherwise. Also None for a tagged
+        call (`knex.raw`...``, no argument positions) and when a spread at or
+        before the SQL position hides which argument is the SQL text."""
+        if not any(m == method for _, m in SQL_FRAGMENT_BUILDERS):
+            return None  # cheap name check first: most calls stop here
+        if args_node is None or args_node.type != "arguments":
+            return None
+        entity = self._origins.entity_of(receiver)
+        index = SQL_FRAGMENT_BUILDERS.get((entity, method)) if entity is not None else None
+        if index is None or any(a.type == "spread_element" for a in args[:index + 1]):
+            return None
+        return index
 
     def _contribute(self, frame: list, child_index: int, value: Taint) -> Taint:
         """Fold one child's value into the frame's accumulator."""
@@ -578,9 +633,24 @@ class FunctionTaintAnalyzer:
     def _check_call_sink(self, node: Node):
         """`f(...)` call sinks."""
         path = self._path(node)
-        sink = _match_call_sink(path)
+        sink = _match_call_sink(path) or self._provenance_sink(node)
         if sink:
             self._check_sink_arguments(node, sink, node.child_by_field_name("arguments"), f"`{path}(...)`")
+
+    def _provenance_sink(self, node: Node) -> SinkDef | None:
+        """`<recognised object>.<method>(...)` raw-SQL sinks whose method
+        name alone is too generic to match (`knex.raw`, postgres `sql.unsafe`)."""
+        callee = node.child_by_field_name("function")
+        if callee is None or callee.type != "member_expression":
+            return None
+        prop = callee.child_by_field_name("property")
+        if prop is None:
+            return None
+        method = self.pf.text(prop)
+        if not any(m == method for _, m in PROVENANCE_SINKS):
+            return None
+        entity = self._origins.entity_of(callee.child_by_field_name("object"))
+        return PROVENANCE_SINKS.get((entity, method)) if entity is not None else None
 
     def _check_new_sink(self, node: Node):
         """`new F(...)` constructor sinks (e.g. `new Function(body)`)."""
@@ -592,12 +662,23 @@ class FunctionTaintAnalyzer:
     def _check_sink_arguments(self, node: Node, sink: SinkDef, args_node: Node | None, sink_label: str):
         if args_node is None:
             return
-        args = args_node.named_children
+        if args_node.type == "template_string":
+            # Tagged call on a sink (db.query`...${x}`): the tag's semantics
+            # are unknown, so the whole template -- every substitution -- is
+            # the checked argument.
+            args = [args_node]
+        else:
+            args = args_node.named_children
         indices = sink.arg_indices if sink.arg_indices else tuple(range(len(args)))
         for idx in indices:
             if idx >= len(args):
                 continue
-            value = self._expr_taint(args[idx])
+            text_node = None
+            if sink.vuln_class == VulnClass.SQLI and idx == 0:
+                obj = _unwrap_transparent(args[idx])  # `({...})`, `{...} as const`
+                if obj is not None and obj.type == "object":
+                    text_node = self._query_config_text(node, obj)
+            value = self._expr_taint(text_node if text_node is not None else args[idx])
             if value.is_live_for(sink.vuln_class):
                 # Cite the input that is live for *this* class.
                 desc = value.origin_for(sink.vuln_class)
@@ -615,6 +696,71 @@ class FunctionTaintAnalyzer:
                     cwe=sink.cwe,
                 ))
                 break
+
+    def _query_config_text(self, call: Node, obj: Node) -> Node | None:
+        """For `<client>.query({ text: ..., values: [...] })` on a recognised
+        client, the node holding the SQL text; None when the call or the
+        object does not match an approved shape exactly (the caller then
+        checks the whole object, as before).
+
+        Requires: the receiver traced to pg / mysql (see origins.py), a method
+        that client accepts a config object on, and an object literal whose
+        every member is a plain `key: value` / shorthand with a key from the
+        allowlist, no key repeated, and exactly one SQL-text key. Spreads,
+        computed or non-plain keys, methods, getters and setters all fail."""
+        callee = call.child_by_field_name("function")
+        if call.type != "call_expression" or callee is None or callee.type != "member_expression":
+            return None
+        prop = callee.child_by_field_name("property")
+        if prop is None:
+            return None
+        shape = QUERY_CONFIG_SHAPES.get(self._origins.entity_of(callee.child_by_field_name("object")) or "")
+        if shape is None or self.pf.text(prop) not in shape.methods:
+            return None
+        seen: set[str] = set()
+        text_values: list[Node] = []
+        for member in obj.named_children:
+            if member.type == "comment":
+                continue
+            if member.type == "shorthand_property_identifier":
+                key, value = self.pf.text(member), member
+            elif member.type == "pair":
+                key_node = member.child_by_field_name("key")
+                value = member.child_by_field_name("value")
+                key = self._plain_key(key_node)
+                if key is None or value is None:
+                    return None
+            else:
+                return None  # spread_element, method_definition (incl. get/set), ...
+            if key in seen:
+                return None
+            seen.add(key)
+            if key in shape.text_keys:
+                text_values.append(value)
+            elif key not in shape.other_keys:
+                return None
+        if len(text_values) != 1:
+            return None
+        # The SQL text must be string-like. A function, method, class or
+        # object literal (e.g. `{ toString: () => 'S ' + id }`) evaluates as
+        # clean here while it may build the text from tainted data, so the
+        # shape is not trusted and the whole object is checked instead.
+        text = _unwrap_transparent(text_values[0])
+        if text is None or text.type in _NON_STRING_TEXT_TYPES:
+            return None
+        return text_values[0]
+
+    def _plain_key(self, key_node: Node | None) -> str | None:
+        """`text` or `'text'` (no escapes); None for computed/numeric keys."""
+        if key_node is None:
+            return None
+        if key_node.type == "property_identifier":
+            return self.pf.text(key_node)
+        if key_node.type == "string":
+            parts = key_node.named_children
+            if len(parts) == 1 and parts[0].type == "string_fragment":
+                return self.pf.text(parts[0])
+        return None
 
     def _property_sink_for(self, left: Node) -> SinkDef | None:
         """The property-assignment sink written by `left` (`el.innerHTML`), if any."""
@@ -1022,7 +1168,9 @@ def analyze_file(pf: ParsedFile, file_relpath: str) -> list[Finding]:
     findings: list[Finding] = []
     path_cache: PathCache = {}  # shared by every scope of this file
     shadowed = find_shadowed_builtins(pf)  # one O(n) pass per file
+    origins = resolve_origins(pf, _is_binding_or_assignment_target)  # once per file
     for scope_root in collect_scope_roots(pf.root):
-        analyzer = FunctionTaintAnalyzer(pf, file_relpath, path_cache, shadowed_builtins=shadowed)
+        analyzer = FunctionTaintAnalyzer(pf, file_relpath, path_cache,
+                                         shadowed_builtins=shadowed, origins=origins)
         findings.extend(analyzer.analyze(scope_root))
     return findings
