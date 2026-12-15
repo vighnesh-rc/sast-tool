@@ -97,6 +97,22 @@ SINKS: list[SinkDef] = [
             "Tainted data concatenated into a SQL query string. Use parameterized queries instead."),
     SinkDef("execute", VulnClass.SQLI, Severity.CRITICAL, "CWE-89",
             "Tainted data concatenated into a SQL statement. Use parameterized queries instead."),
+    # Raw-SQL APIs matched by name. These names are specific to one library
+    # (Prisma's `$`-prefixed client methods; Knex's `*Raw` query-builder
+    # methods), so name matching only adds findings; nothing is trusted here.
+    SinkDef("$queryRawUnsafe", VulnClass.SQLI, Severity.CRITICAL, "CWE-89",
+            "Tainted data in a raw SQL string passed to $queryRawUnsafe(). Use $queryRaw with a tagged template instead."),
+    SinkDef("$executeRawUnsafe", VulnClass.SQLI, Severity.CRITICAL, "CWE-89",
+            "Tainted data in a raw SQL string passed to $executeRawUnsafe(). Use $executeRaw with a tagged template instead."),
+    # Knex: every *Raw method is (sql, bindings) -- only argument 0 is SQL
+    # text; bindings (array, named object or single value) are escaped by
+    # Knex and are never checked. Kept explicit so a change to the default
+    # cannot start reporting bindings.
+    *(SinkDef(m, VulnClass.SQLI, Severity.CRITICAL, "CWE-89",
+              f"Tainted data concatenated into raw SQL passed to Knex {m}(). Use `?` bindings instead.",
+              arg_indices=(0,))
+      for m in ("whereRaw", "orWhereRaw", "andWhereRaw", "havingRaw", "orHavingRaw",
+                "orderByRaw", "groupByRaw", "joinRaw", "fromRaw")),
 
     # --- Path traversal ---
     SinkDef("fs.readFile", VulnClass.PATH_TRAVERSAL, Severity.HIGH, "CWE-22",
@@ -124,6 +140,108 @@ SINKS: list[SinkDef] = [
     SinkDef("fetch", VulnClass.SSRF, Severity.HIGH, "CWE-918",
             "Tainted data used as a fetch() URL, enabling server-side request forgery."),
 ]
+
+# --- Database API origins (P1 phase 2B) ----------------------------------------
+# A value is treated as a recognised database API object only when its origin
+# can be traced, within the file, to one of these packages (see
+# sast/taint/origins.py). Nothing is ever recognised by variable or method
+# name alone.
+
+# Package name -> library family.
+SQL_MODULE_FAMILIES: dict[str, str] = {
+    "pg": "pg",
+    "mysql": "mysql",            # mysqljs: callback API, query() only
+    "mysql2": "mysql2",          # query() and execute(), .promise()
+    "mysql2/promise": "mysql2",
+    "postgres": "postgres",
+    "knex": "knex",
+    "@prisma/client": "prisma",
+}
+
+
+@dataclass(frozen=True)
+class OriginRule:
+    """`new <family export path>(...)` or `<family export path>(...)` creates
+    an object of kind `entity`. `path` is relative to the package's module
+    object (`()` = the module / its default export)."""
+    family: str
+    path: tuple[str, ...]
+    op: str      # "new" or "call"
+    entity: str
+
+
+ORIGIN_RULES: tuple[OriginRule, ...] = (
+    OriginRule("pg", ("Pool",), "new", "pg.client"),
+    OriginRule("pg", ("Client",), "new", "pg.client"),
+    OriginRule("mysql", ("createConnection",), "call", "mysql.client"),
+    OriginRule("mysql", ("createPool",), "call", "mysql.client"),
+    OriginRule("mysql2", ("createConnection",), "call", "mysql2.client"),
+    OriginRule("mysql2", ("createPool",), "call", "mysql2.client"),
+    OriginRule("postgres", (), "call", "postgres.sql"),
+    OriginRule("knex", (), "call", "knex.instance"),
+    OriginRule("knex", ("knex",), "call", "knex.instance"),
+    OriginRule("prisma", ("PrismaClient",), "new", "prisma.client"),
+)
+
+# `<entity>.<method>(...)` returning another recognised object (awaited or not).
+ENTITY_METHOD_RULES: dict[tuple[str, str], str] = {
+    ("pg.client", "connect"): "pg.client",            # pool.connect() -> client
+    # mysql2 only: mysqljs `getConnection` is callback-only and it has no `.promise()`.
+    ("mysql2.client", "getConnection"): "mysql2.client",  # mysql2/promise pool
+    ("mysql2.client", "promise"): "mysql2.client",        # mysql2 pool.promise()
+}
+
+
+@dataclass(frozen=True)
+class QueryConfigShape:
+    """A query-config object literal accepted by a recognised client.
+
+    At `<entity>.<method>({...})` the object is checked *only* through its
+    single SQL-text key, and only if every key is listed here; anything else
+    is checked as a whole, as for any other argument."""
+    entity: str
+    methods: frozenset[str]
+    text_keys: frozenset[str]    # the SQL text (exactly one must be present)
+    other_keys: frozenset[str]   # never SQL text (bound values, options)
+
+
+QUERY_CONFIG_SHAPES: dict[str, QueryConfigShape] = {s.entity: s for s in (
+    # pg: client.query({ text, values, name, rowMode, types })
+    QueryConfigShape("pg.client", frozenset({"query"}), frozenset({"text"}),
+                     frozenset({"values", "name", "rowMode", "types"})),
+    # mysql (mysqljs): connection.query({ sql, values, timeout, nestTables }).
+    # It has no execute(); rowsAsArray is a mysql2 extension.
+    QueryConfigShape("mysql.client", frozenset({"query"}), frozenset({"sql"}),
+                     frozenset({"values", "timeout", "nestTables"})),
+    # mysql2: query(options) and execute(options) both read `sql` and `values`
+    # from the object (BaseConnection.createQuery / execute in the mysql2
+    # source; execute(options) is not in its docs). rowsAsArray is mysql2-only.
+    QueryConfigShape("mysql2.client", frozenset({"query", "execute"}), frozenset({"sql"}),
+                     frozenset({"values", "timeout", "nestTables", "rowsAsArray"})),
+)}
+
+# Raw-SQL methods that are sinks only on a recognised object (their names --
+# `raw`, `unsafe` -- are far too generic to match by name).
+PROVENANCE_SINKS: dict[tuple[str, str], SinkDef] = {
+    ("knex.instance", "raw"): SinkDef(
+        "knex.raw", VulnClass.SQLI, Severity.CRITICAL, "CWE-89",
+        "Tainted data concatenated into raw SQL passed to knex.raw(). Use `?` bindings instead.",
+        arg_indices=(0,)),  # knex.raw(sql, bindings): only the SQL text
+    ("postgres.sql", "unsafe"): SinkDef(
+        "sql.unsafe", VulnClass.SQLI, Severity.CRITICAL, "CWE-89",
+        "Tainted data in a raw SQL string passed to postgres sql.unsafe(). Use the sql`` tagged template instead."),
+}
+
+
+# SQL-fragment builders on a recognised object: the call returns a SQL
+# fragment whose text is one argument (index given here); the other arguments
+# are parameter bindings, escaped by the library, so they do not taint the
+# returned fragment. Only applied when the origin resolver (origins.py) traces
+# the receiver to the package -- never to other objects or methods named
+# `raw`. Mapped to the index of the SQL-text argument.
+SQL_FRAGMENT_BUILDERS: dict[tuple[str, str], int] = {
+    ("knex.instance", "raw"): 0,     # knex.raw(sql, bindings) -> Raw
+}
 
 # --- Sanitizers ---------------------------------------------------------------
 # Sanitization is vulnerability-class-specific. Each sanitizer has a *kind*

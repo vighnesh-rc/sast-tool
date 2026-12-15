@@ -194,6 +194,25 @@ a production-grade one. Concretely:
   placeholder itself happens to be a plain string, though in practice the
   parameterized form (`db.query("... = ?", [id])`) has a static first
   argument and won't trigger.
+  - **Query-config objects** (`pool.query({ text: 'SELECT … $1', values:
+    [id] })` for pg, `{ sql, values }` for mysql/mysql2) are checked only
+    through their SQL text — but only when the client is traced, in the same
+    file, to a `pg`/`mysql`/`mysql2` import (`new Pool()`, `createPool()`,
+    `pool.connect()`, ...) and the object literal is written in the call
+    with only the documented keys. Anything else (an unrecognised receiver,
+    a config held in a variable, spreads, computed keys, getters, unknown
+    keys) is checked as a whole, as before.
+  - **Raw-SQL APIs are sinks:** Prisma `$queryRawUnsafe` / `$executeRawUnsafe`,
+    Knex `whereRaw` / `orderByRaw` / ... (by name), and `knex.raw` /
+    postgres.js `sql.unsafe` (only on a client traced to that package).
+  - A tagged call on a sink (`` db.query`…${x}` ``) checks every
+    substitution. Tagged SQL templates (`` sql`…` ``, `Prisma.sql`) are not
+    trusted yet.
+  - **Library origins are file-wide (temporary):** a client or import name
+    that is bound more than once anywhere in the file (a parameter, `catch`
+    variable or reassignment of the same name) is not recognised. This can
+    only cause false positives. Clients imported from your own modules
+    (`import { pool } from './db'`) are not traced.
 - **Destructuring, shorthand properties and loop bindings are tracked**
   (`const { id } = req.query`, `const { query } = req`, `[a, ...rest]`,
   defaults, `{ url }`, `for (const x of …)` / `for (const k in …)`), but
