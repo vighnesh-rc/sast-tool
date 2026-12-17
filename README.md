@@ -225,6 +225,27 @@ a production-grade one. Concretely:
     `knex.raw` call site; groups that may mix are merged, which can add
     findings but never drops one). Not seen: mutations inside a nested
     function or a callee, and fragments stored through a `Map`/`Set`.
+    Raw methods with known semantics (checked against the Knex source) keep
+    the fragment: `wrap()` whose arguments are all literal SQL text
+    (`.wrap('(', ')')`); settings that return the Raw and never become SQL
+    (`timeout`, `options`, `connection`, `debug`, `transacting`,
+    `queryContext(ctx)`, `on`), whose arguments add no taint at all — a
+    setting is not SQL text, a binding or result data; and `then`/`catch`/`finally`/`asCallback`, which run
+    the query without changing it (their result is a Promise, not a
+    fragment). Any other method call with arguments — `set()`, or a `wrap()`
+    with a non-literal argument, even a clean one — is a mutation as above:
+    its arguments count as SQL text. Known follow-up limitations:
+    - running a mutated fragment directly (`await r`, `.then()`, or passing
+      it to a builder method such as `.where(r)`/`.select(r)`) is not a
+      sink, so `r.wrap(req.query.x, ''); await r` is not reported; only a
+      splice into `knex.raw` or a raw-SQL sink (`whereRaw(r)`) is;
+    - kinds are not branch- or loop-aware: a plain value assigned in one
+      branch (`if (c) r = 'x'`) hides the fragment from later mutations,
+      and a mutation later in a loop body is not seen by an earlier use;
+    - mutations through built-ins or computed names are missed:
+      `Object.assign(r, ...)`, `Reflect.set(r, ...)`, `r['wrap'](...)`,
+      and stores into a container through another name for it
+      (`const p = o; p.f = r`).
   - A tagged call on a sink (`` db.query`…${x}` ``) checks every
     substitution. Tagged SQL templates (`` sql`…` ``, `Prisma.sql`) are not
     trusted yet.

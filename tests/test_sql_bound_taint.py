@@ -493,15 +493,179 @@ def test_mutation_through_alias_voids_kind_knowledge(use):
     assert sqli_sinks(RAW + f"const alias = r; alias.wrap(req.query.p, ''); {use}")
 
 
-def test_kind_is_voided_for_aliases_even_with_clean_arguments():
-    # Direct-mutation parity: `r.wrap('(', ')'); knex.raw('?', [r])` treats
-    # r as UNKNOWN (spliced) and reports the restored binding.
+def test_literal_wrap_keeps_the_fragment_for_aliases():
+    # P2-2 (was a pinned false positive): `wrap` with literal SQL text keeps
+    # the fragment knex.raw built (Knex: `this._wrappedBefore = before; ...
+    # return this;`), so its plain binding stays bound -- directly and
+    # through an alias.
     direct = RAW + "r.wrap('(', ')'); await knex.raw('?', [r]);"
     via_alias = RAW + "const alias = r; alias.wrap('(', ')'); await knex.raw('?', [r]);"
+    assert not sqli_sinks(direct) and not sqli_sinks(via_alias)
+    assert not sqli_sinks(RAW + RAW2 + "const alias = r; alias.wrap('(', ')'); const both = [r, r2]; "
+                                       "await knex.raw('?', [r]);")
+
+
+def test_kind_is_voided_for_aliases_with_clean_non_literal_wrap_arguments():
+    # A wrap argument that is not literal SQL text is a mutation of unknown
+    # effect even when its taint is clean: r is UNKNOWN (possibly spliced)
+    # and the restored binding is reported (direct-mutation parity).
+    prefix = "const prefix = c.p; "
+    direct = RAW + prefix + "r.wrap(prefix, ')'); await knex.raw('?', [r]);"
+    via_alias = RAW + prefix + "const alias = r; alias.wrap(prefix, ')'); await knex.raw('?', [r]);"
     assert sqli_sinks(direct) and sqli_sinks(via_alias)
     # ... and a group merged after the mutation stays mutated
-    assert sqli_sinks(RAW + RAW2 + "const alias = r; alias.wrap('(', ')'); const both = [r, r2]; "
-                                   "await knex.raw('?', [r]);")
+    assert sqli_sinks(RAW + RAW2 + prefix + "const alias = r; alias.wrap(prefix, ')'); "
+                                            "const both = [r, r2]; await knex.raw('?', [r]);")
+
+
+# --- Known fragment methods (P2-2): wrap / config / execute ----------------
+# Semantics verified against knex master (lib/raw.js,
+# lib/builder-interface-augmenter.js): wrap() stores raw SQL text and
+# returns the Raw; timeout/options/connection/debug/transacting/
+# queryContext/on store a setting and return the Raw; then/catch/finally/
+# asCallback run the query and return a Promise.
+
+BOUND = "const r = knex.raw('SELECT * FROM users WHERE id = ?', [id]); "
+PLAIN_R = "const r = knex.raw('SELECT * FROM users'); "
+
+
+@pytest.mark.parametrize("body", [
+    # wrap with literal SQL text: statement, alias, chained, template
+    BOUND + "r.wrap('(', ')'); await knex.raw('select * from t where id in ?', [r]);",
+    BOUND + "const a = r; a.wrap('(', ') as t'); await knex.raw('select ?', [r, a]);",
+    "const sub = knex.raw('select id from u where a = ?', [id]).wrap('(', ')'); "
+    "await knex.raw('select * from t where id in ?', [sub]);",
+    "await knex.raw('select * from t where id in ?', "
+    "[knex.raw('select id from u where a = ?', [id]).wrap('(', ')')]);",
+    BOUND + "r.wrap(`(`, `)`); await knex.raw('select ?', [r]);",
+    BOUND + "r.wrap('(', undefined); r.wrap(null, ')'); await knex.raw('select ?', [r]);",
+    BOUND + "r.wrap('(', ')').wrap('(', ')'); await knex.raw('select ?', [r]);",
+    BOUND + "await knex.raw('select ?', [r.wrap('(', ')').wrap('[', ']')]);",
+    # config methods: statement and chained, clean arguments
+    BOUND + "r.timeout(1000); await knex.raw('select ?', [r]);",
+    BOUND + "r.timeout(1000, { cancel: true }); await knex.raw('select ?', [r]);",
+    BOUND + "r.options({ nestTables: true }); await knex.raw('select ?', [r]);",
+    BOUND + "r.connection(c); await knex.raw('select ?', [r]);",
+    BOUND + "r.debug(true); await knex.raw('select ?', [r]);",
+    BOUND + "r.transacting(c); await knex.raw('select ?', [r]);",
+    BOUND + "r.queryContext({ a: 1 }); await knex.raw('select ?', [r]);",
+    BOUND + "r.on('query', (q: any) => q); await knex.raw('select ?', [r]);",
+    "const sub = knex.raw('select id from u where a = ?', [id]).timeout(1000).debug(true); "
+    "await knex.raw('select * from t where id in ?', [sub]);",
+    BOUND + "await knex.raw('select ?', [r.timeout(1000).wrap('(', ')')]);",
+    # execute methods do not change the fragment
+    BOUND + "r.then((x: any) => x); await knex.raw('select ?', [r]);",
+    BOUND + "r.catch((e: any) => e); await knex.raw('select ?', [r]);",
+    BOUND + "r.finally(() => 0); await knex.raw('select ?', [r]);",
+    BOUND + "r.asCallback((e: any) => e); await knex.raw('select ?', [r]);",
+    # the fragment as is still reaches raw sinks with its binding bound
+    BOUND + "r.wrap('(', ')'); r.timeout(5); await knex('t').whereRaw(r); await db.query(r);",
+])
+def test_known_fragment_methods_keep_the_fragment(body):
+    assert not sqli_sinks(body), body
+
+
+def test_tainted_config_argument_does_not_become_sql():
+    # A setting is never SQL text: no SQLI from a tainted timeout/option,
+    # as a statement, inline, through an alias, or after string conversion.
+    assert not sqli_sinks(PLAIN_R + "r.timeout(req.query.timeout); await knex.raw('SELECT ?', [r]);")
+    assert not sqli_sinks(PLAIN_R + "await knex.raw('SELECT ?', [r.timeout(req.query.timeout)]);")
+    assert not sqli_sinks(PLAIN_R + "const a = r; a.options(req.body.opts); await knex.raw('SELECT ?', [r]);")
+    assert not sqli_sinks(PLAIN_R + "r.timeout(req.query.timeout); await db.query(r.toString());")
+    assert not sqli_sinks(PLAIN_R + "r.timeout(req.query.timeout); await knex('t').whereRaw(r);")
+
+
+@pytest.mark.parametrize("config", [
+    "r.timeout(req.query.timeout)", "r.options(req.body.opts)", "r.connection(req.body.conn)",
+    "r.debug(req.query.debug)", "r.transacting(req.body.trx)", "r.queryContext(req.body.ctx)",
+    "r.on('query', req.body.cb)",
+])
+def test_tainted_config_argument_does_not_taint_the_fragment_or_results(config):
+    # Nor is it a binding or result data: the query result, the fragment
+    # itself and the call's value carry no taint from it, for any class.
+    assert found(PLAIN_R + f"{config}; res.send(await r);") == set()
+    assert found(PLAIN_R + f"{config}; eval(r); res.send(r);") == set()
+    assert found(PLAIN_R + f"res.send(await {config}); eval({config});") == set()
+
+
+def test_config_methods_keep_genuine_taint():
+    # A genuinely tainted fragment (binding) still taints its results, also
+    # behind config calls; and a tainted wrap argument is still SQL text.
+    bound = "const r = knex.raw('SELECT * FROM users WHERE name = ?', [req.query.name]); "
+    assert "XSS" in classes(bound + "res.send(await r);")
+    assert "XSS" in classes(bound + "r.timeout(1000); res.send(await r);")
+    assert "XSS" in classes(bound + "r.timeout(req.query.timeout); res.send(await r);")
+    assert "XSS" in classes(bound + "res.send(await r.timeout(1000).debug(true));")
+    assert "XSS" in classes(PLAIN_R + "r.timeout(req.query.timeout); res.send(await r.wrap(req.query.p, ''));")
+    assert sqli_sinks(PLAIN_R + "r.timeout(req.query.timeout); r.wrap(req.query.prefix, ''); "
+                                "await knex.raw('SELECT ?', [r]);")
+    # the argument's own flows are unaffected (it is still evaluated where used)
+    assert "XSS" in classes(PLAIN_R + "const t = req.query.timeout; r.timeout(t); res.send(t);")
+
+
+@pytest.mark.parametrize("body", [
+    # wrap arguments are SQL text: tainted ones are reported ...
+    PLAIN_R + "r.wrap(req.query.prefix, ''); await knex.raw('SELECT ?', [r]);",
+    PLAIN_R + "r.wrap('(', req.query.suffix); await knex.raw('SELECT ?', [r]);",
+    PLAIN_R + "r.wrap(`(${req.query.p}`, ')'); await knex.raw('SELECT ?', [r]);",
+    PLAIN_R + "const a = r; a.wrap(req.query.prefix, ''); await knex.raw('SELECT ?', [r]);",
+    PLAIN_R + "const o: any = { f: r }; o.f.wrap(req.query.prefix, ''); await knex.raw('SELECT ?', [r]);",
+    PLAIN_R + "await knex.raw('SELECT ?', [r.wrap(req.query.prefix, '')]);",
+    "await knex.raw('SELECT ?', [knex.raw('SELECT 1').wrap(req.query.prefix, '')]);",
+    # ... also after a safe literal wrap or a config call, and mixed in a chain
+    PLAIN_R + "r.wrap('(', ')'); r.wrap(req.query.prefix, ''); await knex.raw('SELECT ?', [r]);",
+    PLAIN_R + "r.timeout(1); r.wrap(req.query.prefix, ''); await knex.raw('SELECT ?', [r]);",
+    PLAIN_R + "r.wrap('(', ')').wrap(req.query.prefix, ''); await knex.raw('SELECT ?', [r]);",
+    PLAIN_R + "await knex.raw('SELECT ?', [r.timeout(1).wrap(req.query.prefix, '')]);",
+    PLAIN_R + "await knex('t').whereRaw(r.wrap(req.query.prefix, ''));",
+    # a non-literal (clean) wrap argument voids the kind: bound binding restored
+    BOUND + "const p = c.p; r.wrap(p, ''); await knex.raw('SELECT ?', [r]);",
+    # set() replaces the SQL: still a mutation of unknown effect
+    PLAIN_R + "r.set(req.query.sql, []); await knex.raw('SELECT ?', [r]);",
+    BOUND + "r.set('SELECT 2', []); await knex.raw('SELECT ?', [r]);",
+    # then/catch return a Promise, never a fragment: possibly spliced
+    BOUND + "await knex.raw('SELECT ?', [r.then((x: any) => x)]);",
+    BOUND + "await knex.raw('SELECT ?', [r.catch((e: any) => e)]);",
+    # a getter call returns the setting, not the fragment
+    BOUND + "await knex.raw('SELECT ?', [r.queryContext()]);",
+    # the SQL text of an inline builder behind safe methods is still checked
+    "await knex.raw('SELECT ?', [knex.raw(`a = ${req.query.p}`).wrap('(', ')')]);",
+    "await knex.raw('SELECT ?', [knex.raw(String(Number(req.query.p))).wrap('(', ')')]);",
+    # a mutated (UNKNOWN) receiver: config calls do not make it known again
+    BOUND + "const p = c.p; r.wrap(p, ''); r.timeout(1); await knex.raw('SELECT ?', [r]);",
+])
+def test_unsafe_fragment_mutations_are_still_detected(body):
+    assert sqli_sinks(body), body
+
+
+def test_mandated_wrap_and_timeout_examples():
+    assert not sqli_sinks("const r = knex.raw('SELECT * FROM users'); r.timeout(req.query.timeout); "
+                          "await knex.raw('SELECT ?', [r]);")
+    assert sqli_sinks("const r = knex.raw('SELECT * FROM users'); r.wrap(req.query.prefix, ''); "
+                      "await knex.raw('SELECT ?', [r]);")
+
+
+@pytest.mark.parametrize("body", [
+    # receivers that are not known fragments: a method named like a Knex
+    # one behaves exactly like any other unknown method
+    "const o = getObj(id); o.wrap('(', ')'); await knex.raw('SELECT ?', [o]);",
+    "const o = getObj(id); o.timeout(1); await knex.raw('SELECT ?', [o]);",
+    "const o = getObj(id); await knex.raw('SELECT ?', [o.timeout(1)]);",
+    "const v: any = Number(id); await db.query(v.timeout(1));",
+    "const v: any = Number(id); v.timeout(1); await db.query(v);",
+    "const o = { f: knex.raw('a = ?', [id]) }; await knex.raw('SELECT ?', [o.f.wrap('(', ')')]);",
+])
+def test_fragment_methods_need_a_known_fragment(body):
+    renamed = body.replace(".wrap(", ".zz(").replace(".timeout(", ".zz(")
+    assert found(body) == found(renamed), body
+
+
+def test_fragment_methods_keep_sql_bound_only_on_fragments():
+    # Number() sanitization is not kept through `.timeout()` on a non-fragment
+    assert sqli_sinks("const v: any = Number(id); await db.query(v.timeout(1));")
+    # without a Knex origin nothing is a fragment
+    assert found("const r = knex.raw('a = ?', [id]).wrap('(', ')'); eval(r);", prelude="") == \
+        found("const r = knex.raw('a = ?', [id]).zz('(', ')'); eval(r);", prelude="")
 
 
 @pytest.mark.parametrize("body", [
@@ -805,3 +969,25 @@ def test_deep_alias_expressions_do_not_recurse_and_are_linear(make):
     e1, k1, _ = _work(src(1500))
     e2, k2, out = _work(src(3000))
     assert e2 <= 2.5 * e1 + 10 and k2 <= 2.5 * k1 + 10, (e1, e2, k1, k2)
+
+
+@pytest.mark.parametrize("make, sqli, d", [
+    # long chains of known fragment methods: each link's kind is computed
+    # once per chain (_fragment_chain_kind), not once per link
+    (lambda d: "r" + ".wrap('(', ')').timeout(1)" * d, False, 1500),
+    (lambda d: "await knex.raw('?', [r" + ".wrap('(', ')').timeout(1)" * d + "])", False, 1500),
+    (lambda d: "await knex.raw('?', [r" + ".timeout(1)" * d + ".wrap(req.query.p, '')])", True, 1500),
+    # nested builders behind a safe method: each inner builder is deferred
+    # to the walker, not re-evaluated by every enclosing level (depth as in
+    # test_deeply_nested_fragments_are_linear: origin resolution, outside
+    # this phase, is slower on very deep nesting)
+    (lambda d: "await " + "knex.raw('?', [" * d + "req.query.id" + "]).wrap('(', ')')" * d, False, 300),
+])
+def test_fragment_method_chains_are_linear(make, sqli, d):
+    def src(d):
+        return (KNEX + "\nasync function h(req) { const r = knex.raw('a = ?', [req.query.id]); "
+                f"{make(d)}; }}")
+    e1, k1, _ = _work(src(d))
+    e2, k2, out = _work(src(2 * d))
+    assert e2 <= 2.5 * e1 + 10 and k2 <= 2.5 * k1 + 10, (e1, e2, k1, k2)
+    assert bool([f for f in out if f.vuln_class.name == "SQLI"]) == sqli

@@ -258,6 +258,51 @@ SQL_FRAGMENT_BUILDERS: dict[tuple[str, str], FragmentSpec] = {
     ("knex.instance", "raw"): FragmentSpec(text_index=0, bindings_from=1, fragment_kind="knex.raw"),
 }
 
+# Methods of a fragment object whose semantics are known (P1 phase 2B-2a),
+# per fragment kind. Any other method called with arguments on a fragment is
+# treated as a mutation of unknown effect (kind voided, arguments' taint
+# joined into the fragment as SQL text). Categories:
+#   sql-text: the arguments become SQL text of the fragment, and the method
+#             returns the fragment itself. Identity is kept only when every
+#             argument is literal SQL text written in the code; otherwise it
+#             is a mutation as above.
+#   config:   stores a setting that never becomes SQL text, a binding or
+#             query-result data, and returns the fragment itself (with no
+#             arguments too, unless listed in FRAGMENT_GETTERS_WITHOUT_ARGS).
+#             Its arguments add no taint to the fragment or its results.
+#   execute:  runs the query and returns a Promise (not the fragment); the
+#             SQL is not changed.
+FRAGMENT_METHOD_SQL_TEXT = "sql-text"
+FRAGMENT_METHOD_CONFIG = "config"
+FRAGMENT_METHOD_EXECUTE = "execute"
+
+FRAGMENT_METHODS: dict[str, dict[str, str]] = {
+    # Verified against knex master, lib/raw.js and
+    # lib/builder-interface-augmenter.js (Raw extends EventEmitter):
+    "knex.raw": {
+        # `this._wrappedBefore = before; this._wrappedAfter = after; return
+        # this;` -- toSQL concatenates them around the SQL as raw text.
+        "wrap": FRAGMENT_METHOD_SQL_TEXT,
+        # `set(sql, bindings)` replaces the SQL: deliberately not listed
+        # (a mutation of unknown effect).
+        "timeout": FRAGMENT_METHOD_CONFIG,       # sets _timeout / _cancelOnTimeout
+        "options": FRAGMENT_METHOD_CONFIG,       # pushes driver options
+        "connection": FRAGMENT_METHOD_CONFIG,    # sets the connection to use
+        "debug": FRAGMENT_METHOD_CONFIG,         # sets the _debug flag
+        "transacting": FRAGMENT_METHOD_CONFIG,   # switches to the transaction's client
+        "queryContext": FRAGMENT_METHOD_CONFIG,  # context for wrapIdentifier hooks
+        "on": FRAGMENT_METHOD_CONFIG,            # EventEmitter listener
+        "then": FRAGMENT_METHOD_EXECUTE,         # client.runner(this).run().then(...)
+        "catch": FRAGMENT_METHOD_EXECUTE,        # this.then().catch(...)
+        "finally": FRAGMENT_METHOD_EXECUTE,      # this.then().finally(...)
+        "asCallback": FRAGMENT_METHOD_EXECUTE,   # returns this.then()
+    },
+}
+
+# Config methods that are getters when called without arguments (they then
+# return the setting, not the fragment).
+FRAGMENT_GETTERS_WITHOUT_ARGS: frozenset[str] = frozenset({"queryContext"})
+
 # --- Sanitizers ---------------------------------------------------------------
 # Sanitization is vulnerability-class-specific. Each sanitizer has a *kind*
 # (what kind of guarantee its output carries) and the set of taint classes

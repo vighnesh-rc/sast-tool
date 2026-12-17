@@ -34,6 +34,11 @@ from sast.models import Finding, VulnClass
 from sast.parser import ParsedFile, ancestors
 from sast.rules.sinks_sources import (
     COERCIONS,
+    FRAGMENT_GETTERS_WITHOUT_ARGS,
+    FRAGMENT_METHOD_CONFIG,
+    FRAGMENT_METHOD_EXECUTE,
+    FRAGMENT_METHOD_SQL_TEXT,
+    FRAGMENT_METHODS,
     GLOBAL_OBJECT_NAMES,
     GUARDED_BUILTIN_NAMES,
     PRESERVING_FUNCTIONS,
@@ -94,6 +99,24 @@ _ROLE_OTHER = 0             # receiver / SQL text: unknown-call rule (restore)
 _ROLE_BIND = 1              # plain value sent as a bound parameter
 _ROLE_SPLICE_FRAGMENT = 2   # fragment of the same library: spliced as SQL
 _ROLE_SPLICE_UNKNOWN = 3    # may be a fragment: treated as spliced (restore)
+# Roles in a known fragment-method call (FRAGMENT_METHODS) on a fragment:
+_ROLE_SELF = 4              # the receiver: the call returns it as is
+
+
+def _fragment_method_index() -> dict[str, tuple[str, frozenset[str]]]:
+    """method -> (category, fragment kinds that have it). A method name
+    must mean the same category in every kind that lists it."""
+    index: dict[str, tuple[str, frozenset[str]]] = {}
+    for kind, methods in FRAGMENT_METHODS.items():
+        for method, category in methods.items():
+            old = index.get(method)
+            if old is not None and old[0] != category:
+                raise ValueError(f"fragment method {method!r} has two categories")
+            index[method] = (category, (old[1] if old else frozenset()) | {kind})
+    return index
+
+
+_FRAGMENT_METHOD_INDEX = _fragment_method_index()
 
 # Value kinds tracked per scope (P1 phase 2B-2a). A missing entry is UNKNOWN.
 _PLAIN = "plain"            # provably not a library fragment object
@@ -461,6 +484,11 @@ class FunctionTaintAnalyzer:
         # Call node -> (group, may be a fragment) already computed for it,
         # so a call nested in an expression is examined once (linear).
         self._group_memo: dict[tuple[int, int], tuple[int | None, bool]] = {}
+        # Known fragment-method call -> kind of its value (see
+        # _fragment_chain_kind). Valid only while the state `_kind` reads
+        # does not change: every write to _kinds, _group_of or
+        # _group_mutated and every union goes through _kind_state_changed.
+        self._chain_kind_memo: dict[tuple[int, int], str | None] = {}
 
     # -- taint evaluation -----------------------------------------------
 
@@ -632,6 +660,17 @@ class FunctionTaintAnalyzer:
                 if not pairs:
                     return CLEAN
                 return [_SQL_FRAGMENT, [c for c, _ in pairs], 0, CLEAN, tuple(r for _, r in pairs)]
+            fm = self._known_fragment_method(node) if method in _FRAGMENT_METHOD_INDEX else None
+            if fm is not None and fm[0] != FRAGMENT_METHOD_EXECUTE:
+                # `r.wrap('(', ')')` / `r.timeout(ms)` on a known fragment:
+                # the value is r itself (its `sql-bound` state kept). wrap's
+                # literal arguments are SQL text (unknown-call rule). A
+                # config argument is a setting -- never SQL text, a binding
+                # or result data -- so it is not part of the value at all.
+                # then/catch/...: a Promise, the unknown-call rule below.
+                if fm[0] == FRAGMENT_METHOD_SQL_TEXT:
+                    return [_SQL_FRAGMENT, [fm[2], *fm[3]], 0, CLEAN, (_ROLE_SELF,) + (_ROLE_OTHER,) * len(fm[3])]
+                return [_SQL_FRAGMENT, [fm[2]], 0, CLEAN, (_ROLE_SELF,)]
             # A method call on a tainted receiver returns tainted data
             # (`s.trim()`, `s.split(",")`, ...): the receiver is joined like
             # an argument, and any sanitization it carried is lost.
@@ -670,6 +709,106 @@ class FunctionTaintAnalyzer:
         args_node = call.child_by_field_name("arguments")
         args = list(args_node.named_children) if args_node is not None else []  # as _plan_call
         return self._fragment_spec(callee.child_by_field_name("object"), method, args_node, args)
+
+    def _fragment_method(self, call: Node) -> tuple[str, frozenset[str], Node, list[Node]] | None:
+        """`<receiver>.<m>(args)` where `m` is a fragment method of known
+        semantics (FRAGMENT_METHODS) used in its safe form: (category,
+        fragment kinds that have `m`, receiver, arguments). Syntactic only --
+        whether the receiver *is* such a fragment is for the caller to check.
+
+        None for any other call, a tagged call, a getter form
+        (`queryContext()`), and a sql-text method (`wrap`) unless every
+        argument is literal SQL text written in the code: a `wrap` with any
+        other argument stays a mutation of unknown effect."""
+        if not self._track_kinds:
+            return None
+        callee = call.child_by_field_name("function")
+        if callee is None or callee.type != "member_expression":
+            return None
+        prop = callee.child_by_field_name("property")
+        if prop is None or prop.type != "property_identifier":
+            return None
+        method = self.pf.text(prop)
+        entry = _FRAGMENT_METHOD_INDEX.get(method)
+        if entry is None:
+            return None
+        args_node = call.child_by_field_name("arguments")
+        receiver = callee.child_by_field_name("object")
+        if args_node is None or args_node.type != "arguments" or receiver is None:
+            return None
+        args = [a for a in args_node.named_children if a.type != "comment"]
+        category, kinds = entry
+        if category == FRAGMENT_METHOD_CONFIG and not args and method in FRAGMENT_GETTERS_WITHOUT_ARGS:
+            return None
+        if category == FRAGMENT_METHOD_SQL_TEXT and not all(map(self._is_literal_sql_text, args)):
+            return None
+        return category, kinds, receiver, args
+
+    @staticmethod
+    def _is_literal_sql_text(node: Node) -> bool:
+        """A string literal, a template string without substitutions, or
+        `null` / `undefined` (Knex skips a falsy wrap part)."""
+        node = _unwrap_transparent(node)
+        if node is None:
+            return False
+        if node.type in ("string", "null", "undefined"):
+            return True
+        return node.type == "template_string" and not any(
+            c.type == "template_substitution" for c in node.named_children)
+
+    def _known_fragment_method(self, call: Node):
+        """`_fragment_method` of `call` when its receiver is known (`_kind`)
+        to be a fragment of a kind that has the method; None otherwise."""
+        fm = self._fragment_method(call)
+        if fm is None:
+            return None
+        receiver_kind = self._fragment_chain_kind(fm[2])
+        if receiver_kind is None or receiver_kind == _PLAIN or receiver_kind not in fm[1]:
+            return None
+        return fm
+
+    def _fragment_chain_base(self, node: Node | None) -> Node | None:
+        """The receiver at the bottom of a chain of known fragment methods
+        that return their receiver (`X.wrap('(', ')').timeout(1)` -> X);
+        `node` itself (unwrapped) if it is not such a call."""
+        current = _unwrap_transparent(node)
+        while current is not None and current.type == "call_expression":
+            self.kind_node_visits += 1
+            fm = self._fragment_method(current)
+            if fm is None or fm[0] == FRAGMENT_METHOD_EXECUTE:
+                break
+            current = _unwrap_transparent(fm[2])
+        return current
+
+    def _fragment_chain_kind(self, node: Node) -> str | None:
+        """`_kind(node)`, computed once for a whole chain of known fragment
+        methods (`r.wrap('(', ')').timeout(1).debug()`): every link's value
+        kind is memoized, so planning each link of an n-link chain costs
+        O(1) after the first instead of O(n) (quadratic overall)."""
+        memo = self._chain_kind_memo
+        chain: list[tuple[tuple[int, int], frozenset[str]]] = []   # outermost first
+        current = _unwrap_transparent(node)
+        while current is not None and current.type == "call_expression":
+            self.kind_node_visits += 1
+            key = (current.start_byte, current.end_byte)
+            if key in memo:
+                break
+            fm = self._fragment_method(current)
+            if fm is None or fm[0] == FRAGMENT_METHOD_EXECUTE:
+                break
+            chain.append((key, fm[1]))
+            current = _unwrap_transparent(fm[2])
+        if current is None:
+            kind = None
+        elif current.type == "call_expression" and (current.start_byte, current.end_byte) in memo:
+            kind = memo[(current.start_byte, current.end_byte)]
+        else:
+            kind = self._kind(current)
+        for key, kinds in reversed(chain):
+            if kind is not None and kind != _PLAIN and kind not in kinds:
+                kind = None
+            memo[key] = kind
+        return kind
 
     def _fragment_children(self, spec: FragmentSpec, receiver: Node | None,
                            args: list[Node]) -> list[tuple[Node, int]]:
@@ -719,6 +858,9 @@ class FunctionTaintAnalyzer:
         if node is None:
             return None
         result: str | None = ""        # "" = no leaf seen yet
+        # Fragment kinds allowed by the known fragment methods passed through
+        # (`r.wrap('(', ')')` is `r` only if r's kind has `wrap`); None: any.
+        allowed: frozenset[str] | None = None
         stack: list[tuple[Node, bool]] = [(node, True)]  # (node, fragment allowed here)
 
         def meet(kind: str | None) -> bool:
@@ -820,6 +962,13 @@ class FunctionTaintAnalyzer:
                     else:
                         return None             # methods, getters, setters: not plain data
             elif t == "call_expression":
+                fm = self._fragment_method(current)
+                if fm is not None and fm[0] != FRAGMENT_METHOD_EXECUTE:
+                    # `r.wrap('(', ')')`, `r.timeout(1000)`: returns r itself.
+                    # (then/catch/... return a Promise: UNKNOWN, below.)
+                    allowed = fm[1] if allowed is None else allowed & fm[1]
+                    stack.append((fm[2], frag_ok))
+                    continue
                 kind = self._call_kind(current, stack)
                 if kind == "":
                     continue                    # decided by the receiver just pushed
@@ -831,6 +980,8 @@ class FunctionTaintAnalyzer:
                 # new, tagged templates (handled in _call_kind), functions,
                 # classes, this, nested assignments, anything unsupported.
                 return None
+        if result and result != _PLAIN and allowed is not None and result not in allowed:
+            return None
         return result or None
 
     def _call_kind(self, call: Node, stack: list) -> str | None:
@@ -865,6 +1016,7 @@ class FunctionTaintAnalyzer:
         (`_group_info` of the value; default: holds no fragment)."""
         if not self._track_kinds:
             return
+        self._kind_state_changed()
         if kind is None:
             self._kinds.pop(name, None)
         else:
@@ -878,6 +1030,17 @@ class FunctionTaintAnalyzer:
             self._may_be.add(name)
         else:
             self._may_be.discard(name)
+
+    def _pop_kind(self, name: str):
+        """`name`'s kind becomes UNKNOWN (its alias group is kept)."""
+        if self._kinds.pop(name, None) is not None:
+            self._kind_state_changed()
+
+    def _kind_state_changed(self):
+        """Called on every write to the state `_kind` reads (_kinds,
+        _group_of, _group_mutated, union-find): memoized kinds are void."""
+        if self._chain_kind_memo:
+            self._chain_kind_memo.clear()
 
     def _kind_if_tracked(self, node: Node | None) -> str | None:
         return self._kind(node) if self._track_kinds else None
@@ -905,6 +1068,7 @@ class FunctionTaintAnalyzer:
         if ra == rb:
             return ra
         self._uf[rb] = ra
+        self._kind_state_changed()
         added = self._group_added.pop(rb, None)
         if added is not None:
             self._group_added[ra] = labels.join(self._group_added.get(ra, CLEAN), added)
@@ -923,7 +1087,11 @@ class FunctionTaintAnalyzer:
         g, direct = group
         if not self._track_kinds or g is None:
             return
-        self._group_of[name] = self._union(self._group_of.get(name), g)
+        old = self._group_of.get(name)
+        new = self._union(old, g)
+        if new != old:
+            self._group_of[name] = new
+            self._kind_state_changed()
         if direct:
             self._may_be.add(name)
 
@@ -1073,7 +1241,14 @@ class FunctionTaintAnalyzer:
             `toSQL()`) do not mutate;
           * a local container (`x` PLAIN, or already holding a fragment, and
             not itself a fragment) called with fragment arguments may store
-            them (`list.push(r)`): `x` now contains their group."""
+            them (`list.push(r)`): `x` now contains their group.
+
+        Exception: a fragment method of known semantics (FRAGMENT_METHODS)
+        on a receiver known to be such a fragment keeps the group's kind.
+        `r.wrap('(', ')')` (literal SQL text only) joins its arguments'
+        taint as SQL text. A config method (`r.timeout(ms)`) joins nothing:
+        a setting never becomes SQL text, a binding or result data.
+        then/catch/finally/asCallback run the query and change nothing."""
         callee = call.child_by_field_name("function")
         if callee is None or callee.type != "member_expression":
             return
@@ -1103,7 +1278,7 @@ class FunctionTaintAnalyzer:
         # PLAIN receiver: stays PLAIN only for PLAIN arguments.
         if name is not None and self._kinds.get(name) == _PLAIN:
             if any(self._kind(a) != _PLAIN for a in args):
-                self._kinds.pop(name, None)
+                self._pop_kind(name)
             return
 
         if name is not None:
@@ -1115,6 +1290,18 @@ class FunctionTaintAnalyzer:
         fragment_name = name is not None and self._kinds.get(name) not in (None, _PLAIN)
         if target is None and not fragment_name:
             return
+        fm = self._known_fragment_method(call)
+        if fm is not None:
+            if fm[0] != FRAGMENT_METHOD_SQL_TEXT:
+                return                          # a setting / runs the query: no change
+            added = CLEAN
+            for a in fm[3]:
+                added = labels.join(added, labels.restore(self._expr_taint(a)))
+            if fragment_name:
+                self._taint_weak(name, added)
+            if target is not None:
+                self._add_group_taint(target, added)
+            return
         added = CLEAN
         for a in args:
             added = labels.join(added, labels.restore(self._expr_taint(a)))
@@ -1122,17 +1309,27 @@ class FunctionTaintAnalyzer:
             # A fragment-kind receiver is also updated directly (its own
             # entry, as before alias groups); the group below covers every
             # alias.
-            self._kinds.pop(name, None)
+            self._pop_kind(name)
             self._taint_weak(name, added)
         if target is not None:
             self._mutate_group(target, added)
+
+    def _add_group_taint(self, g: int, added: Taint):
+        """`added` reaches every member of group `g` (lazily, when read);
+        the members' kind is kept -- the fragments were not replaced or
+        changed in an unknown way."""
+        if not added.is_clean:
+            root = self._find(g)
+            self._group_added[root] = labels.join(self._group_added.get(root, CLEAN), added)
 
     def _mutate_group(self, g: int, added: Taint):
         """The fragments of group `g` may have been changed in place: every
         member's kind is void and `added` reaches every member's taint
         (both applied lazily, when a member is read)."""
         root = self._find(g)
-        self._group_mutated.add(root)
+        if root not in self._group_mutated:
+            self._group_mutated.add(root)
+            self._kind_state_changed()
         if not added.is_clean:
             self._group_added[root] = labels.join(self._group_added.get(root, CLEAN), added)
 
@@ -1208,6 +1405,8 @@ class FunctionTaintAnalyzer:
                 # Spliced as SQL: its own text taint applies as is, and its
                 # bindings stay bound. Nothing else survives.
                 return labels.join(acc, labels.keep_only_kind(value, SQL_BOUND_KIND))
+            if role == _ROLE_SELF:
+                return labels.join(acc, value)          # the same object, as is
             return labels.join(acc, labels.restore(value))
         if mode == _PRESERVE_METHOD and child_index == 0:
             method = frame[4]
@@ -1306,12 +1505,16 @@ class FunctionTaintAnalyzer:
                 return
         for child, role in self._fragment_children(spec, receiver, args):
             if role == _ROLE_SPLICE_FRAGMENT:
-                inner = _unwrap_transparent(child)
-                if inner is not None and inner.type == "call_expression":
-                    # An inline builder call: the walker visits it next and
-                    # checks it there (above), so it is not evaluated here --
-                    # re-evaluating each nested level from every enclosing
-                    # one would be quadratic in the nesting depth.
+                inner = self._fragment_chain_base(child)
+                if inner is not None and inner.type == "call_expression" \
+                        and self._fragment_spec_of_call(inner) is not None:
+                    # An inline builder call, possibly behind known fragment
+                    # methods (`knex.raw(...).wrap('(', ')')`: literal SQL
+                    # text, or settings that never become SQL): the walker
+                    # visits it next and checks it there (above), so it is
+                    # not evaluated here -- re-evaluating each nested level
+                    # from every enclosing one would be quadratic in the
+                    # nesting depth.
                     self._spliced_calls.add((inner.start_byte, inner.end_byte))
                     continue
                 value = labels.keep_only_kind(self._expr_taint(child), SQL_BOUND_KIND)
@@ -1508,7 +1711,7 @@ class FunctionTaintAnalyzer:
         name = self.pf.text(name_node)
         if augmented:
             self._taint_weak(name, value)
-            self._kinds.pop(name, None)
+            self._pop_kind(name)
             self._weak_group(name, self._group_info_if_tracked(value_node))
         else:
             self._bind(name, value)
@@ -1614,7 +1817,7 @@ class FunctionTaintAnalyzer:
                 if name in self._may_be or obj is None or obj.type != "identifier":
                     self._mutate_group(g, labels.restore(value))
             if not (kind == _PLAIN and self._kinds.get(name) == _PLAIN):
-                self._kinds.pop(name, None)
+                self._pop_kind(name)
             self._weak_group(name, (group[0], False))
         elif self._track_kinds:
             obj = target.child_by_field_name("object")
