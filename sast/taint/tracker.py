@@ -43,7 +43,9 @@ from sast.rules.sinks_sources import (
     RADIX_RESTRICTED_METHODS,
     SINKS,
     SOURCES,
+    SQL_BOUND_KIND,
     SQL_FRAGMENT_BUILDERS,
+    FragmentSpec,
     SinkDef,
     SourceDef,
 )
@@ -72,12 +74,55 @@ _NON_STRING_TEXT_TYPES = FUNCTION_NODE_TYPES | {"object", "class"}
 _ALL_PRESERVING_METHODS: frozenset[str] = frozenset().union(*PRESERVING_METHODS.values())
 
 # Expression evaluation modes (how a node combines its children's taint).
-_JOIN, _UNKNOWN_CALL, _COERCE, _PRESERVE_METHOD, _PRESERVE_FUNCTION = range(5)
+_JOIN, _UNKNOWN_CALL, _COERCE, _PRESERVE_METHOD, _PRESERVE_FUNCTION, _SQL_FRAGMENT = range(6)
+
+# `extra` marker on a _JOIN frame whose node does not pass a fragment object
+# through unchanged (member reads, string conversion, containers, await):
+# the `sql-bound` guarantee of a child does not survive it (P1 phase 2B-2a).
+_STRIP_SQL = object()
+
+# Node types whose value is one of their children *as is* (same object), so
+# a fragment's `sql-bound` state is kept. Every other joined node strips it.
+_SQL_BOUND_CARRIER_TYPES = {
+    "parenthesized_expression", "as_expression", "non_null_expression", "satisfies_expression",
+    "ternary_expression", "sequence_expression",
+}
+
+# Roles of the children of a _SQL_FRAGMENT frame (a recognised fragment
+# builder such as knex.raw). See FunctionTaintAnalyzer._fragment_children.
+_ROLE_OTHER = 0             # receiver / SQL text: unknown-call rule (restore)
+_ROLE_BIND = 1              # plain value sent as a bound parameter
+_ROLE_SPLICE_FRAGMENT = 2   # fragment of the same library: spliced as SQL
+_ROLE_SPLICE_UNKNOWN = 3    # may be a fragment: treated as spliced (restore)
+
+# Value kinds tracked per scope (P1 phase 2B-2a). A missing entry is UNKNOWN.
+_PLAIN = "plain"            # provably not a library fragment object
+_KIND_FROM_NODE = object()  # _bind_pattern default: classify the value node
+
+# Arithmetic compound assignments always produce a primitive. The logical
+# ones (`||=`, `&&=`, `??=`) may store the right-hand value itself.
+_LOGICAL_ASSIGN_OPS = {"||=", "&&=", "??="}
+_LOGICAL_BINARY_OPS = {"||", "&&", "??"}
+
+# Library families whose objects can build fragments (entity "knex.instance"
+# belongs to family "knex").
+_FRAGMENT_FAMILIES = frozenset(entity.split(".")[0] for entity, _ in SQL_FRAGMENT_BUILDERS)
 
 _ASSIGNMENT_TYPES = ("assignment_expression", "augmented_assignment_expression")
 
 
 _LITERAL_NODE_TYPES = {"string", "number", "true", "false", "null", "undefined", "regex"}
+
+# Alias-group info of a value (see FunctionTaintAnalyzer._group_info): the
+# group of fragments it may be or contain (None: none), and whether it may
+# itself be one of them.
+_GroupInfo = tuple[int | None, bool]
+
+# Expressions whose value is a primitive (or the query result, for `await`),
+# never a fragment object: _group_info does not look inside them.
+_GROUP_OPAQUE_PRIMITIVES = {"template_string", "unary_expression", "update_expression", "await_expression"}
+# Children _group_info never needs to look at (not pushed at all).
+_GROUP_SKIP_LEAVES = _LITERAL_NODE_TYPES | _GROUP_OPAQUE_PRIMITIVES | {"comment", "property_identifier"}
 
 
 PathCache = dict[tuple[int, int, str], str]
@@ -383,6 +428,39 @@ class FunctionTaintAnalyzer:
         # assignment-chain links collected by `_apply_assignment_chain`. Lets
         # tests assert linear-time behaviour without wall-clock timing.
         self.eval_node_visits: int = 0
+        # Value kinds (P1 phase 2B-2a): variable name -> _PLAIN or a fragment
+        # kind (FragmentSpec.fragment_kind). Absent means UNKNOWN. Only kept
+        # in files that import a library with fragment builders (the map is
+        # needed only to classify bindings of a recognised builder call).
+        self._kinds: dict[str, str] = {}
+        self._track_kinds: bool = bool(self._origins.families & _FRAGMENT_FAMILIES)
+        # Work counter for kind classification (separate from
+        # eval_node_visits so existing bounds are unaffected).
+        self.kind_node_visits: int = 0
+        # Fragment-builder calls written inline as a spliced binding of an
+        # enclosing builder sink (see _check_spliced_bindings).
+        self._spliced_calls: set[tuple[int, int]] = set()
+        # Fragment alias groups (P1 phase 2B-2a). A fragment object is
+        # mutable (Raw.wrap / Raw.set change its SQL), and several names may
+        # refer to it (`const alias = r`), so a mutation through one name
+        # must reach every other. One group per fragment-builder call site
+        # (allocation-site abstraction), merged by union-find whenever a
+        # value may combine several (`c ? r1 : r2`, `[r1, r2]`). Merging too
+        # much only adds findings. See _group_info / _call_side_effects.
+        #   _group_of: name -> group of fragments it may be or contain;
+        #   _may_be:   names that may *be* a fragment (not just contain one);
+        #   _group_added: root -> taint added to the group by mutations,
+        #              joined lazily into every member's taint when read;
+        #   _group_mutated: roots mutated at least once (members' kind
+        #              knowledge is void: read as UNKNOWN).
+        self._group_of: dict[str, int] = {}
+        self._may_be: set[str] = set()
+        self._uf: dict[int, int] = {}
+        self._group_added: dict[int, Taint] = {}
+        self._group_mutated: set[int] = set()
+        # Call node -> (group, may be a fragment) already computed for it,
+        # so a call nested in an expression is examined once (linear).
+        self._group_memo: dict[tuple[int, int], tuple[int | None, bool]] = {}
 
     # -- taint evaluation -----------------------------------------------
 
@@ -454,7 +532,15 @@ class FunctionTaintAnalyzer:
         if t in ("identifier", "shorthand_property_identifier"):
             # `shorthand_property_identifier` is the `url` in `{ url }`:
             # a read of the variable `url`, not just a property name.
-            return self.taint.get(self.pf.text(node), CLEAN)
+            name = self.pf.text(node)
+            value = self.taint.get(name, CLEAN)
+            if self._group_added:
+                # Taint added by a mutation through another alias.
+                g = self._group_of.get(name)
+                added = self._group_added.get(self._find(g)) if g is not None else None
+                if added is not None:
+                    value = labels.join(value, added)
+            return value
 
         if t == "assignment_expression":
             # The value of `a = v` is `v`; the old value of `a` is
@@ -468,9 +554,11 @@ class FunctionTaintAnalyzer:
             if src:
                 return labels.source(f"{src.description} (`{path}`)")
             # Member access / indexing keeps the object's taint (including its
-            # sanitized state). The index of a subscript is not data.
+            # sanitized state). The index of a subscript is not data. A
+            # property of a SQL fragment (`r.sql`, `r.bindings`) is not the
+            # fragment, so its `sql-bound` guarantee is dropped (_STRIP_SQL).
             obj = node.child_by_field_name("object")
-            return [_JOIN, [obj], 0, CLEAN, None] if obj is not None else CLEAN
+            return [_JOIN, [obj], 0, CLEAN, _STRIP_SQL] if obj is not None else CLEAN
 
         if t == "call_expression":
             return self._plan_call(node)
@@ -484,7 +572,8 @@ class FunctionTaintAnalyzer:
         if t == "template_string":
             subs = [c.named_children[0] for c in node.named_children
                     if c.type == "template_substitution" and c.named_children]
-            return [_JOIN, subs, 0, CLEAN, None] if subs else CLEAN
+            # String conversion: a fragment's bindings become plain text.
+            return [_JOIN, subs, 0, CLEAN, _STRIP_SQL] if subs else CLEAN
 
         if t in _LITERAL_NODE_TYPES:
             return CLEAN
@@ -499,8 +588,12 @@ class FunctionTaintAnalyzer:
         # don't special-case (ternaries, spreads, arrays, objects, await, TS
         # wrappers, compound assignment, ...): the value may be (or
         # contain) any child, so join them. Data movement keeps sanitization.
+        # Only nodes whose value is a child object itself keep a fragment's
+        # `sql-bound` state; operators, containers and `await` drop it.
         children = node.named_children
-        return [_JOIN, children, 0, CLEAN, None] if children else CLEAN
+        if not children:
+            return CLEAN
+        return [_JOIN, children, 0, CLEAN, None if t in _SQL_BOUND_CARRIER_TYPES else _STRIP_SQL]
 
     def _plan_call(self, node: Node):
         path = self._path(node)
@@ -528,13 +621,17 @@ class FunctionTaintAnalyzer:
             if method in _ALL_PRESERVING_METHODS and (
                     method not in RADIX_RESTRICTED_METHODS or self._radix_is_inert(args)):
                 return [_PRESERVE_METHOD, children, 0, CLEAN, method]
-            sql_index = self._sql_fragment_index(receiver, method, args_node, args)
-            if sql_index is not None:
+            spec = self._fragment_spec(receiver, method, args_node, args)
+            if spec is not None:
                 # `knex.raw(sql, bindings)` on a recognised instance: the
-                # fragment's taint is its SQL text's; bindings are escaped.
-                # Otherwise an unknown call, as below.
-                children = ([receiver] if receiver is not None else []) + args[sql_index:sql_index + 1]
-                return [_UNKNOWN_CALL, children, 0, CLEAN, None] if children else CLEAN
+                # fragment carries its SQL text's taint (unknown-call rule),
+                # plain bindings as `sql-bound` (SQLI neutralized, every
+                # other class live), and spliced or possibly-spliced
+                # bindings as they are. Otherwise an unknown call, as below.
+                pairs = self._fragment_children(spec, receiver, args)
+                if not pairs:
+                    return CLEAN
+                return [_SQL_FRAGMENT, [c for c, _ in pairs], 0, CLEAN, tuple(r for _, r in pairs)]
             # A method call on a tainted receiver returns tainted data
             # (`s.trim()`, `s.split(",")`, ...): the receiver is joined like
             # an argument, and any sanitization it carried is lost.
@@ -542,22 +639,557 @@ class FunctionTaintAnalyzer:
 
         return [_UNKNOWN_CALL, args, 0, CLEAN, None] if args else CLEAN
 
-    def _sql_fragment_index(self, receiver: Node | None, method: str,
-                            args_node: Node | None, args: list[Node]) -> int | None:
-        """Index of the SQL-text argument when this call is a SQL-fragment
-        builder (SQL_FRAGMENT_BUILDERS) on a receiver the origin resolver
-        traces to the right package; None otherwise. Also None for a tagged
-        call (`knex.raw`...``, no argument positions) and when a spread at or
+    def _fragment_spec(self, receiver: Node | None, method: str,
+                       args_node: Node | None, args: list[Node]) -> FragmentSpec | None:
+        """The FragmentSpec when this call is a SQL-fragment builder
+        (SQL_FRAGMENT_BUILDERS) on a receiver the origin resolver traces to
+        the right package; None otherwise. Also None for a tagged call
+        (`knex.raw`...``, no argument positions) and when a spread at or
         before the SQL position hides which argument is the SQL text."""
         if not any(m == method for _, m in SQL_FRAGMENT_BUILDERS):
             return None  # cheap name check first: most calls stop here
         if args_node is None or args_node.type != "arguments":
             return None
         entity = self._origins.entity_of(receiver)
-        index = SQL_FRAGMENT_BUILDERS.get((entity, method)) if entity is not None else None
-        if index is None or any(a.type == "spread_element" for a in args[:index + 1]):
+        spec = SQL_FRAGMENT_BUILDERS.get((entity, method)) if entity is not None else None
+        if spec is None or any(a.type == "spread_element" for a in args[:spec.text_index + 1]):
             return None
-        return index
+        return spec
+
+    def _fragment_spec_of_call(self, call: Node) -> FragmentSpec | None:
+        """`_fragment_spec` for a call_expression node."""
+        callee = call.child_by_field_name("function")
+        if callee is None or callee.type != "member_expression":
+            return None
+        prop = callee.child_by_field_name("property")
+        if prop is None:
+            return None
+        method = self.pf.text(prop)
+        if not any(m == method for _, m in SQL_FRAGMENT_BUILDERS):
+            return None
+        args_node = call.child_by_field_name("arguments")
+        args = list(args_node.named_children) if args_node is not None else []  # as _plan_call
+        return self._fragment_spec(callee.child_by_field_name("object"), method, args_node, args)
+
+    def _fragment_children(self, spec: FragmentSpec, receiver: Node | None,
+                           args: list[Node]) -> list[tuple[Node, int]]:
+        """Children of a fragment-builder call with their roles.
+
+        The receiver and the SQL-text argument follow the unknown-call rule
+        (_ROLE_OTHER). Every argument from `spec.bindings_from` on is a
+        binding; an array or object literal (or a spread of an array literal)
+        is opened one level so each element is classified on its own. A
+        binding is _ROLE_BIND only when `_kind` proves it is a plain value,
+        _ROLE_SPLICE_FRAGMENT when it is a fragment of the same kind, and
+        _ROLE_SPLICE_UNKNOWN otherwise (possibly spliced: conservative)."""
+        pairs: list[tuple[Node, int]] = []
+        if receiver is not None:
+            pairs.append((receiver, _ROLE_OTHER))
+        if spec.text_index < len(args):
+            pairs.append((args[spec.text_index], _ROLE_OTHER))
+        for arg in args[spec.bindings_from:]:
+            if arg.type == "comment":
+                continue
+            for child in self._binding_elements(arg):
+                kind = self._kind(child)
+                if kind == _PLAIN:
+                    role = _ROLE_BIND
+                elif kind == spec.fragment_kind:
+                    role = _ROLE_SPLICE_FRAGMENT
+                else:
+                    role = _ROLE_SPLICE_UNKNOWN
+                pairs.append((child, role))
+        return pairs
+
+    # -- value kinds (P1 phase 2B-2a) ---------------------------------------
+
+    def _kind(self, node: Node | None) -> str | None:
+        """What kind of value `node` evaluates to: _PLAIN (provably not a
+        library fragment object), a fragment kind (an origin-verified builder
+        call such as knex.raw, or a variable holding one), or None (UNKNOWN).
+
+        Syntactic and conservative: anything not listed below is UNKNOWN --
+        in particular every unknown call, `new`, tagged call, function,
+        parameter and unbound name. Only value-identity positions (wrappers,
+        `||`/`&&`/`??`, ternary branches, the last sequence element) can carry
+        a fragment; inside a container, member read or `await` a fragment
+        makes the value UNKNOWN. Iterative (explicit stack), stops at the
+        first UNKNOWN, and never descends into calls' arguments or nested
+        assignments, so each node is examined at most once per call."""
+        if node is None:
+            return None
+        result: str | None = ""        # "" = no leaf seen yet
+        stack: list[tuple[Node, bool]] = [(node, True)]  # (node, fragment allowed here)
+
+        def meet(kind: str | None) -> bool:
+            """Join `kind` into the result; False once the result is UNKNOWN."""
+            nonlocal result
+            if kind is None or (result != "" and result != kind):
+                result = None
+                return False
+            result = kind
+            return True
+
+        while stack:
+            current, frag_ok = stack.pop()
+            self.kind_node_visits += 1
+            t = current.type
+            if t in _TRANSPARENT_TYPES:
+                inner = next((c for c in current.named_children if c.type != "comment"), None)
+                if inner is None:
+                    return None
+                stack.append((inner, frag_ok))
+            elif t == "await_expression":
+                inner = next((c for c in current.named_children if c.type != "comment"), None)
+                if inner is None:
+                    return None
+                stack.append((inner, False))   # awaiting a fragment runs it
+            elif t in _LITERAL_NODE_TYPES or t in ("template_string", "unary_expression", "update_expression"):
+                if not meet(_PLAIN):
+                    return None
+            elif t == "binary_expression":
+                op = current.child_by_field_name("operator")
+                if op is not None and op.type in _LOGICAL_BINARY_OPS:
+                    left = current.child_by_field_name("left")
+                    right = current.child_by_field_name("right")
+                    if left is None or right is None:
+                        return None
+                    stack.append((right, frag_ok))
+                    stack.append((left, frag_ok))
+                elif not meet(_PLAIN):          # arithmetic, comparison, ...: a primitive
+                    return None
+            elif t == "ternary_expression":
+                cons = current.child_by_field_name("consequence")
+                alt = current.child_by_field_name("alternative")
+                if cons is None or alt is None:
+                    return None
+                stack.append((alt, frag_ok))
+                stack.append((cons, frag_ok))
+            elif t == "sequence_expression":
+                last = next((c for c in reversed(current.named_children) if c.type != "comment"), None)
+                if last is None:
+                    return None
+                stack.append((last, frag_ok))
+            elif t in ("identifier", "shorthand_property_identifier"):
+                name = self.pf.text(current)
+                kind = self._kinds.get(name)
+                if kind is not None and kind != _PLAIN and not frag_ok:
+                    kind = None
+                if kind is not None and self._group_mutated and self._in_mutated_group(name):
+                    kind = None                 # mutated through an alias
+                if not meet(kind):
+                    return None
+            elif t in ("member_expression", "subscript_expression"):
+                if _match_source(self._path(current)):
+                    if not meet(_PLAIN):        # request data: JSON, never an object with methods
+                        return None
+                    continue
+                obj = current.child_by_field_name("object")
+                if obj is None:
+                    return None
+                stack.append((obj, False))      # a property of a PLAIN value is PLAIN
+            elif t == "array":
+                if not meet(_PLAIN):
+                    return None
+                for el in current.named_children:
+                    if el.type == "comment":
+                        continue
+                    if el.type == "spread_element":
+                        el = next((c for c in el.named_children if c.type != "comment"), None)
+                        if el is None:
+                            return None
+                    stack.append((el, False))
+            elif t == "object":
+                if not meet(_PLAIN):
+                    return None
+                for member in current.named_children:
+                    mt = member.type
+                    if mt == "comment":
+                        continue
+                    if mt == "pair":
+                        value = member.child_by_field_name("value")
+                        if value is None:
+                            return None
+                        stack.append((value, False))
+                    elif mt in ("shorthand_property_identifier", "spread_element"):
+                        target = member if mt == "shorthand_property_identifier" else \
+                            next((c for c in member.named_children if c.type != "comment"), None)
+                        if target is None:
+                            return None
+                        stack.append((target, False))
+                    else:
+                        return None             # methods, getters, setters: not plain data
+            elif t == "call_expression":
+                kind = self._call_kind(current, stack)
+                if kind == "":
+                    continue                    # decided by the receiver just pushed
+                if kind is None or (kind != _PLAIN and not frag_ok):
+                    return None
+                if not meet(kind):
+                    return None
+            else:
+                # new, tagged templates (handled in _call_kind), functions,
+                # classes, this, nested assignments, anything unsupported.
+                return None
+        return result or None
+
+    def _call_kind(self, call: Node, stack: list) -> str | None:
+        """Kind of a call for `_kind`: the fragment kind of an origin-verified
+        builder; _PLAIN for a trusted built-in coercion / String(); for an
+        inert built-in method (PRESERVING_METHODS) the receiver is pushed
+        and "" returned (PLAIN iff the receiver is); None otherwise."""
+        args_node = call.child_by_field_name("arguments")
+        if args_node is None or args_node.type != "arguments":
+            return None                         # tagged template: unknown semantics
+        spec = self._fragment_spec_of_call(call)
+        if spec is not None:
+            return spec.fragment_kind
+        callee = call.child_by_field_name("function")
+        builtin = self._trusted_builtin_path(callee)
+        if builtin is not None and (builtin in _COERCION_BY_PATH
+                                    or any(builtin in fns for fns in PRESERVING_FUNCTIONS.values())):
+            return _PLAIN                       # Number(), parseInt(), Boolean(), String(): primitives
+        if callee is not None and callee.type == "member_expression":
+            prop = callee.child_by_field_name("property")
+            receiver = callee.child_by_field_name("object")
+            if prop is not None and prop.type == "property_identifier" and receiver is not None \
+                    and self.pf.text(prop) in _ALL_PRESERVING_METHODS:
+                # A PLAIN value is a primitive or a literal/JSON container,
+                # so its methods are the built-ins: `id.trim()`, `xs.join()`.
+                stack.append((receiver, False))
+                return ""
+        return None
+
+    def _set_kind(self, name: str, kind: str | None, group: _GroupInfo = (None, False)):
+        """Definite write of `name`'s kind (None = UNKNOWN) and alias group
+        (`_group_info` of the value; default: holds no fragment)."""
+        if not self._track_kinds:
+            return
+        if kind is None:
+            self._kinds.pop(name, None)
+        else:
+            self._kinds[name] = kind
+        g, direct = group
+        if g is None:
+            self._group_of.pop(name, None)
+        else:
+            self._group_of[name] = g
+        if direct and g is not None:
+            self._may_be.add(name)
+        else:
+            self._may_be.discard(name)
+
+    def _kind_if_tracked(self, node: Node | None) -> str | None:
+        return self._kind(node) if self._track_kinds else None
+
+    # -- fragment alias groups (P1 phase 2B-2a) ------------------------------
+
+    def _find(self, g: int) -> int:
+        """Union-find root of group `g` (iterative, with path compression)."""
+        uf = self._uf
+        root = g
+        while uf.get(root, root) != root:
+            root = uf[root]
+        while g != root:
+            uf[g], g = root, uf[g]
+        return root
+
+    def _union(self, a: int | None, b: int | None) -> int | None:
+        """Merge two groups (either may be None) and return the root of the
+        result (None if both are None). Added taint and the mutated flag of
+        the merged group are the union of both."""
+        if a is None or b is None:
+            other = a if b is None else b
+            return self._find(other) if other is not None else None
+        ra, rb = self._find(a), self._find(b)
+        if ra == rb:
+            return ra
+        self._uf[rb] = ra
+        added = self._group_added.pop(rb, None)
+        if added is not None:
+            self._group_added[ra] = labels.join(self._group_added.get(ra, CLEAN), added)
+        if rb in self._group_mutated:
+            self._group_mutated.discard(rb)
+            self._group_mutated.add(ra)
+        return ra
+
+    def _in_mutated_group(self, name: str) -> bool:
+        g = self._group_of.get(name)
+        return g is not None and self._find(g) in self._group_mutated
+
+    def _weak_group(self, name: str, group: _GroupInfo):
+        """`name` may now also be (direct) or contain the fragments of
+        `group`; what it held before is kept (weak update)."""
+        g, direct = group
+        if not self._track_kinds or g is None:
+            return
+        self._group_of[name] = self._union(self._group_of.get(name), g)
+        if direct:
+            self._may_be.add(name)
+
+    def _group_info_if_tracked(self, node: Node | None) -> _GroupInfo:
+        if not self._track_kinds or node is None:
+            return (None, False)
+        return self._group_info([node])
+
+    def _group_info(self, nodes: list[Node]) -> _GroupInfo:
+        """The alias group of the fragments the value(s) of `nodes` may be or
+        contain, and whether a value may itself *be* such a fragment.
+
+        Conservative and syntactic: every fragment-builder call and every
+        name holding a group found in the expression counts, and all of them
+        are merged into one group. A call or member read in a value position
+        may return a fragment it can reach (`helper(r)`, `r.wrap(...)`
+        returns `r`, `arr[0]`), so it "may be" one when any group is found;
+        array/object literals only contain. Skipped: literals, operators that
+        yield primitives, template strings, `await` (awaiting a thenable
+        fragment yields the query result, never the fragment) and function
+        bodies (closures are not tracked). Iterative; each call node is
+        examined once overall (_group_memo), so the work is linear.
+
+        Each call's memo entry is its *own* group (receiver and arguments
+        only), built bottom-up: a call is closed after its children, and its
+        group then joins the enclosing call's (or the result). A call
+        written next to a fragment (`[r, knex('t').where(x)]`) is therefore
+        not taken for that fragment when the walker reaches it later."""
+        found: int | None = None
+        direct = False
+        opaque = False        # a call / member read / other in a value position
+        frames: list[list] = []   # open calls: [memo key, own group so far]
+
+        def add(g: int):
+            nonlocal found
+            if frames:
+                frames[-1][1] = self._union(frames[-1][1], g)
+            else:
+                found = self._union(found, g)
+
+        # (node, value position, closes a call frame)
+        stack: list[tuple[Node, bool, bool]] = [(n, True, False) for n in nodes]
+        while stack:
+            current, value_pos, closing = stack.pop()
+            if closing:
+                key, own = frames.pop()
+                own = self._find(own) if own is not None else None
+                self._group_memo[key] = (own, own is not None)
+                if own is not None:
+                    add(own)
+                continue
+            self.kind_node_visits += 1
+            t = current.type
+            if t in FUNCTION_NODE_TYPES or t in _LITERAL_NODE_TYPES or t in _GROUP_OPAQUE_PRIMITIVES:
+                continue
+            if t == "comment":
+                continue
+            if t in ("identifier", "shorthand_property_identifier"):
+                name = self.pf.text(current)
+                g = self._group_of.get(name)
+                if g is not None:
+                    add(g)
+                    if value_pos and name in self._may_be:
+                        direct = True
+                continue
+            if t in _TRANSPARENT_TYPES or t == "sequence_expression":
+                # The value is a child as is. (Non-final sequence elements
+                # are kept too: harmless over-approximation.)
+                stack.extend((c, value_pos, False) for c in current.named_children)
+                continue
+            if t == "binary_expression":
+                op = current.child_by_field_name("operator")
+                if op is not None and op.type in _LOGICAL_BINARY_OPS:
+                    stack.extend((c, value_pos, False) for c in current.named_children)
+                continue                                    # arithmetic / comparison: primitive
+            if t == "ternary_expression":
+                for field in ("consequence", "alternative"):
+                    branch = current.child_by_field_name(field)
+                    if branch is not None:
+                        stack.append((branch, value_pos, False))
+                continue
+            if t == "assignment_expression":
+                right = current.child_by_field_name("right")
+                if right is not None:
+                    stack.append((right, value_pos, False))
+                continue
+            if t == "call_expression":
+                key = (current.start_byte, current.end_byte)
+                memo = self._group_memo.get(key)
+                if memo is not None:
+                    g, d = memo
+                    if g is not None:
+                        add(g)
+                        if value_pos and d:
+                            direct = True
+                    continue
+                frames.append([key, None])
+                stack.append((current, value_pos, True))    # closed after its children
+                callee = current.child_by_field_name("function")
+                args_node = current.child_by_field_name("arguments")
+                if self._fragment_spec_of_call(current) is not None:
+                    site = current.start_byte               # allocation site
+                    self._uf.setdefault(site, site)
+                    add(site)
+                    if value_pos:
+                        direct = True
+                elif callee is not None and callee.type == "member_expression":
+                    # A method may return its receiver (`r.wrap(...)` is `r`).
+                    receiver = callee.child_by_field_name("object")
+                    if receiver is not None:
+                        stack.append((receiver, False, False))
+                    opaque = opaque or value_pos
+                else:
+                    # A plain call: its result may be any argument.
+                    opaque = opaque or value_pos
+                if args_node is not None:
+                    children = [args_node] if args_node.type == "template_string" else args_node.named_children
+                    stack.extend((c, False, False) for c in children if c.type not in _GROUP_SKIP_LEAVES)
+                continue
+            if t in ("member_expression", "subscript_expression"):
+                # A part of a value holding fragments may be one of them. The
+                # property name / index is not data that ends up in the value.
+                obj = current.child_by_field_name("object")
+                if obj is not None:
+                    stack.append((obj, False, False))
+                opaque = opaque or value_pos
+                continue
+            if t not in ("array", "object", "pair", "spread_element") and value_pos:
+                opaque = True                           # containers contain, never are
+            stack.extend((c, False, False) for c in current.named_children if c.type not in _GROUP_SKIP_LEAVES)
+        if found is None:
+            return (None, False)
+        return (self._find(found), direct or opaque)
+
+    def _call_side_effects(self, call: Node):
+        """`x.m(args)` may mutate `x` in place (P1 phase 2B-2a):
+
+          * a PLAIN `x` stays PLAIN only if every argument is PLAIN
+            (`xs.push(knex.raw(...))` puts a fragment in a PLAIN array);
+          * if `x` may be a fragment -- directly, through an alias, or as a
+            part reached through a member read or call chain (`o.f.wrap()`,
+            `r.wrap(a).wrap(b)`) -- and any argument is passed, its whole
+            alias group is mutated: every member's kind becomes UNKNOWN and
+            the arguments' taint (sanitization restored) is joined into every
+            member. Knex's `raw.wrap(before, after)` adds raw SQL text to the
+            fragment (and returns it). Argument-less methods (`toString()`,
+            `toSQL()`) do not mutate;
+          * a local container (`x` PLAIN, or already holding a fragment, and
+            not itself a fragment) called with fragment arguments may store
+            them (`list.push(r)`): `x` now contains their group."""
+        callee = call.child_by_field_name("function")
+        if callee is None or callee.type != "member_expression":
+            return
+        args_node = call.child_by_field_name("arguments")
+        if args_node is None:
+            return
+        if args_node.type != "arguments":       # tagged: `x.m`...``
+            args = [args_node]
+        else:
+            args = [a for a in args_node.named_children if a.type != "comment"]
+        if not args:
+            return
+        receiver = _unwrap_transparent(callee.child_by_field_name("object"))
+        if receiver is None:
+            return
+        name = self.pf.text(receiver) if receiver.type == "identifier" else None
+
+        # Possible store of fragments into a local container.
+        root = self._store_root(receiver)
+        root_name = self.pf.text(root) if root is not None else None
+        if root_name is not None and root_name not in self._may_be and (
+                self._kinds.get(root_name) == _PLAIN or root_name in self._group_of):
+            stored, _ = self._group_info(args)
+            if stored is not None:
+                self._weak_group(root_name, (stored, False))
+
+        # PLAIN receiver: stays PLAIN only for PLAIN arguments.
+        if name is not None and self._kinds.get(name) == _PLAIN:
+            if any(self._kind(a) != _PLAIN for a in args):
+                self._kinds.pop(name, None)
+            return
+
+        if name is not None:
+            g = self._group_of.get(name)
+            target = g if g is not None and name in self._may_be else None
+        else:
+            g, may_be = self._group_info([receiver])
+            target = g if may_be else None
+        fragment_name = name is not None and self._kinds.get(name) not in (None, _PLAIN)
+        if target is None and not fragment_name:
+            return
+        added = CLEAN
+        for a in args:
+            added = labels.join(added, labels.restore(self._expr_taint(a)))
+        if fragment_name:
+            # A fragment-kind receiver is also updated directly (its own
+            # entry, as before alias groups); the group below covers every
+            # alias.
+            self._kinds.pop(name, None)
+            self._taint_weak(name, added)
+        if target is not None:
+            self._mutate_group(target, added)
+
+    def _mutate_group(self, g: int, added: Taint):
+        """The fragments of group `g` may have been changed in place: every
+        member's kind is void and `added` reaches every member's taint
+        (both applied lazily, when a member is read)."""
+        root = self._find(g)
+        self._group_mutated.add(root)
+        if not added.is_clean:
+            self._group_added[root] = labels.join(self._group_added.get(root, CLEAN), added)
+
+    @staticmethod
+    def _join_kinds(a: str | None, b: str | None) -> str | None:
+        return a if a is not None and a == b else None
+
+    @staticmethod
+    def _binding_elements(arg: Node) -> list[Node]:
+        """The values one bindings argument supplies: the elements of an array
+        literal, the property values of an object literal, the elements of a
+        spread array literal; otherwise the argument itself. An object with
+        anything but plain `key: value` / shorthand / spread members (methods,
+        getters, setters) is kept whole, so `_kind` classifies it UNKNOWN."""
+        node = _unwrap_transparent(arg)
+        if node is not None and node.type == "spread_element":
+            inner = _unwrap_transparent(next((c for c in node.named_children if c.type != "comment"), None))
+            if inner is None:
+                return [arg]
+            node = inner
+            if node.type != "array":
+                return [node]
+        if node is None:
+            return [arg]
+        if node.type == "array":
+            out = []
+            for el in node.named_children:
+                if el.type == "comment":
+                    continue
+                if el.type == "spread_element":
+                    inner = next((c for c in el.named_children if c.type != "comment"), None)
+                    out.append(inner if inner is not None else el)
+                else:
+                    out.append(el)
+            return out
+        if node.type == "object":
+            out = []
+            for member in node.named_children:
+                t = member.type
+                if t == "comment":
+                    continue
+                if t == "pair":
+                    value = member.child_by_field_name("value")
+                    if value is None:
+                        return [arg]
+                    out.append(value)
+                elif t == "shorthand_property_identifier":
+                    out.append(member)
+                elif t == "spread_element":
+                    inner = next((c for c in member.named_children if c.type != "comment"), None)
+                    if inner is None:
+                        return [arg]
+                    out.append(inner)
+                else:
+                    return [arg]  # method, getter, setter, ...: classify whole (UNKNOWN)
+            return out
+        return [arg]
 
     def _contribute(self, frame: list, child_index: int, value: Taint) -> Taint:
         """Fold one child's value into the frame's accumulator."""
@@ -565,7 +1197,18 @@ class FunctionTaintAnalyzer:
         if value.is_clean:
             return acc
         if mode == _JOIN:
+            if frame[4] is _STRIP_SQL and value.sanitized:
+                value = labels.drop_kind(value, SQL_BOUND_KIND)
             return labels.join(acc, value)
+        if mode == _SQL_FRAGMENT:
+            role = frame[4][child_index]
+            if role == _ROLE_BIND:
+                return labels.join(acc, labels.bind_sql(value))
+            if role == _ROLE_SPLICE_FRAGMENT:
+                # Spliced as SQL: its own text taint applies as is, and its
+                # bindings stay bound. Nothing else survives.
+                return labels.join(acc, labels.keep_only_kind(value, SQL_BOUND_KIND))
+            return labels.join(acc, labels.restore(value))
         if mode == _PRESERVE_METHOD and child_index == 0:
             method = frame[4]
             return labels.join(acc, labels.preserve(
@@ -635,7 +1278,50 @@ class FunctionTaintAnalyzer:
         path = self._path(node)
         sink = _match_call_sink(path) or self._provenance_sink(node)
         if sink:
-            self._check_sink_arguments(node, sink, node.child_by_field_name("arguments"), f"`{path}(...)`")
+            label = f"`{path}(...)`"
+            found = self._check_sink_arguments(node, sink, node.child_by_field_name("arguments"), label)
+            if not found and sink.vuln_class == VulnClass.SQLI:
+                self._check_spliced_bindings(node, sink, label)
+
+    def _check_spliced_bindings(self, node: Node, sink: SinkDef, sink_label: str):
+        """A SQL sink that is also an origin-verified fragment builder
+        (`knex.raw(sql, bindings)`): bindings the library may splice into the
+        SQL -- fragments, and anything not provably a plain value -- are
+        checked for SQLI like the SQL text. Plain bindings are bound
+        parameters and are never checked here."""
+        spec = self._fragment_spec_of_call(node)
+        if spec is None:
+            return
+        callee = node.child_by_field_name("function")
+        args_node = node.child_by_field_name("arguments")
+        args = list(args_node.named_children) if args_node is not None else []
+        receiver = callee.child_by_field_name("object") if callee is not None else None
+        if (node.start_byte, node.end_byte) in self._spliced_calls and spec.text_index < len(args):
+            # This call is written inline as a binding of an enclosing
+            # builder, which splices it: its SQL text counts as spliced SQL
+            # text, with phase 2A sanitization restored (unknown-call rule).
+            value = labels.restore(self._expr_taint(args[spec.text_index]))
+            if value.is_live_for(sink.vuln_class):
+                self._report(node, sink, value, sink_label)
+                return
+        for child, role in self._fragment_children(spec, receiver, args):
+            if role == _ROLE_SPLICE_FRAGMENT:
+                inner = _unwrap_transparent(child)
+                if inner is not None and inner.type == "call_expression":
+                    # An inline builder call: the walker visits it next and
+                    # checks it there (above), so it is not evaluated here --
+                    # re-evaluating each nested level from every enclosing
+                    # one would be quadratic in the nesting depth.
+                    self._spliced_calls.add((inner.start_byte, inner.end_byte))
+                    continue
+                value = labels.keep_only_kind(self._expr_taint(child), SQL_BOUND_KIND)
+            elif role == _ROLE_SPLICE_UNKNOWN:
+                value = labels.restore(self._expr_taint(child))
+            else:
+                continue
+            if value.is_live_for(sink.vuln_class):
+                self._report(node, sink, value, sink_label)
+                return
 
     def _provenance_sink(self, node: Node) -> SinkDef | None:
         """`<recognised object>.<method>(...)` raw-SQL sinks whose method
@@ -659,9 +1345,10 @@ class FunctionTaintAnalyzer:
         if sink:
             self._check_sink_arguments(node, sink, node.child_by_field_name("arguments"), f"`new {path}(...)`")
 
-    def _check_sink_arguments(self, node: Node, sink: SinkDef, args_node: Node | None, sink_label: str):
+    def _check_sink_arguments(self, node: Node, sink: SinkDef, args_node: Node | None, sink_label: str) -> bool:
+        """Check the sink's argument positions; True if a finding was added."""
         if args_node is None:
-            return
+            return False
         if args_node.type == "template_string":
             # Tagged call on a sink (db.query`...${x}`): the tag's semantics
             # are unknown, so the whole template -- every substitution -- is
@@ -678,24 +1365,33 @@ class FunctionTaintAnalyzer:
                 obj = _unwrap_transparent(args[idx])  # `({...})`, `{...} as const`
                 if obj is not None and obj.type == "object":
                     text_node = self._query_config_text(node, obj)
-            value = self._expr_taint(text_node if text_node is not None else args[idx])
+            if text_node is not None:
+                # The config's SQL text is used as a string: a fragment's
+                # `sql-bound` guarantee does not apply to it.
+                value = labels.drop_kind(self._expr_taint(text_node), SQL_BOUND_KIND)
+            else:
+                value = self._expr_taint(args[idx])
             if value.is_live_for(sink.vuln_class):
-                # Cite the input that is live for *this* class.
-                desc = value.origin_for(sink.vuln_class)
-                self.findings.append(Finding(
-                    rule_id=f"taint.{sink.vuln_class.name.lower()}",
-                    vuln_class=sink.vuln_class,
-                    severity=sink.severity,
-                    file_path=self.file_relpath,
-                    line=self.pf.line_of(node),
-                    column=self.pf.column_of(node),
-                    message=sink.message,
-                    snippet=self.pf.snippet_of(node),
-                    tainted_source=desc,
-                    sink=sink_label,
-                    cwe=sink.cwe,
-                ))
-                break
+                self._report(node, sink, value, sink_label)
+                return True
+        return False
+
+    def _report(self, node: Node, sink: SinkDef, value: Taint, sink_label: str):
+        # Cite the input that is live for *this* class.
+        desc = value.origin_for(sink.vuln_class)
+        self.findings.append(Finding(
+            rule_id=f"taint.{sink.vuln_class.name.lower()}",
+            vuln_class=sink.vuln_class,
+            severity=sink.severity,
+            file_path=self.file_relpath,
+            line=self.pf.line_of(node),
+            column=self.pf.column_of(node),
+            message=sink.message,
+            snippet=self.pf.snippet_of(node),
+            tainted_source=desc,
+            sink=sink_label,
+            cwe=sink.cwe,
+        ))
 
     def _query_config_text(self, call: Node, obj: Node) -> Node | None:
         """For `<client>.query({ text: ..., values: [...] })` on a recognised
@@ -809,10 +1505,14 @@ class FunctionTaintAnalyzer:
         if name_node is None or name_node.type != "identifier" or value_node is None:
             return
         value = self._expr_taint(value_node)
+        name = self.pf.text(name_node)
         if augmented:
-            self._taint_weak(self.pf.text(name_node), value)
+            self._taint_weak(name, value)
+            self._kinds.pop(name, None)
+            self._weak_group(name, self._group_info_if_tracked(value_node))
         else:
-            self._bind(self.pf.text(name_node), value)
+            self._bind(name, value)
+            self._set_kind(name, self._kind_if_tracked(value_node), self._group_info_if_tracked(value_node))
 
     # -- binding primitives ----------------------------------------------
     # Every write to the taint state goes through these two methods, so the
@@ -877,7 +1577,8 @@ class FunctionTaintAnalyzer:
             return current
         return None
 
-    def _record_store(self, target: Node, value: Taint):
+    def _record_store(self, target: Node, value: Taint, kind: str | None = None,
+                      group: _GroupInfo = (None, False)):
         """`o.x = v` / `o[k] = v`. Field-insensitive: a tainted store taints
         the whole root object `o` (weak update -- a safe store never clears
         it, since other fields may still hold tainted data).
@@ -888,16 +1589,47 @@ class FunctionTaintAnalyzer:
         it made every later read of `el.id` / `el.value` a false positive.
 
         A sanitized value is joined too, so the object carries its sanitized
-        state; a live value already in the object stays live (join)."""
+        state; a live value already in the object stays live (join). The
+        object is not a fragment, so a stored fragment's `sql-bound` state is
+        dropped.
+
+        `kind` is the stored value's kind (P1 phase 2B-2a): the root keeps a
+        PLAIN kind only if the stored value is PLAIN too; any other store --
+        including into a fragment -- makes the root UNKNOWN. This happens
+        before the early returns, so a clean store still invalidates it.
+
+        Alias groups: a store into a fragment (`alias.sql = v`, the root may
+        be a fragment) or into a part that may be one (`o.f.sql = v`, the
+        root may contain one) mutates the fragment's whole alias group, like
+        a mutating method call (see _call_side_effects); so does a store into
+        any other object expression that may be one (`keep(r).sql = v`,
+        `(c ? r : s).sql = v`). The root then also contains the stored
+        value's group (`o.f = r`)."""
+        root = self._store_root(target)
+        if self._track_kinds and root is not None:
+            name = self.pf.text(root)
+            g = self._group_of.get(name)
+            if g is not None:
+                obj = _unwrap_transparent(target.child_by_field_name("object"))
+                if name in self._may_be or obj is None or obj.type != "identifier":
+                    self._mutate_group(g, labels.restore(value))
+            if not (kind == _PLAIN and self._kinds.get(name) == _PLAIN):
+                self._kinds.pop(name, None)
+            self._weak_group(name, (group[0], False))
+        elif self._track_kinds:
+            obj = target.child_by_field_name("object")
+            g, may_be = self._group_info([obj]) if obj is not None else (None, False)
+            if g is not None and may_be:
+                self._mutate_group(g, labels.restore(value))
         if value.is_clean:
             return
         if self._property_sink_for(target) is not None:
             return
-        root = self._store_root(target)
         if root is not None:
-            self._taint_weak(self.pf.text(root), value)
+            self._taint_weak(self.pf.text(root), labels.drop_kind(value, SQL_BOUND_KIND))
 
-    def _bind_pattern(self, pattern: Node, value_node: Node | None, *, taint: Taint | None = None):
+    def _bind_pattern(self, pattern: Node, value_node: Node | None, *, taint: Taint | None = None,
+                      kind: str | None | object = _KIND_FROM_NODE, group: _GroupInfo | None = None):
         """Bind every name in a destructuring pattern from `value_node`.
 
         Field-insensitive: if the value is tainted, every bound name is
@@ -921,9 +1653,23 @@ class FunctionTaintAnalyzer:
                 return
             taint = self._expr_taint(value_node)
         root_path = self._access_path(value_node) if value_node is not None else None
+        # Every name bound here is a *part* of the value (a property, an
+        # element, the rest), never a fragment object itself.
+        taint = labels.drop_kind(taint, SQL_BOUND_KIND)
+        # Kind (P1 phase 2B-2a): parts of a PLAIN value are PLAIN; parts of
+        # anything else are UNKNOWN.
+        if kind is _KIND_FROM_NODE:
+            kind = self._kind_if_tracked(value_node)
+        part_kind = _PLAIN if kind == _PLAIN else None
+        # Alias group: any part of a value that is or contains fragments may
+        # be one of them (field-insensitive).
+        if group is None:
+            group = self._group_info_if_tracked(value_node)
+        part_group: _GroupInfo = (group[0], group[0] is not None)
 
-        # (pattern node, taint, access path or None)
-        work: list[tuple[Node, Taint, str | None]] = [(pattern, taint, root_path)]
+        # (pattern node, taint, access path or None, kind, alias group)
+        work: list[tuple[Node, Taint, str | None, str | None, _GroupInfo]] = [
+            (pattern, taint, root_path, part_kind, part_group)]
 
         def child_state(value: Taint, path: str | None, key: str | None) -> tuple[Taint, str | None]:
             """Taint of `<value>.<key>` given the taint of `<value>`
@@ -936,23 +1682,24 @@ class FunctionTaintAnalyzer:
             return value, child_path
 
         while work:
-            node, value, path = work.pop()
+            node, value, path, slot_kind, slot_group = work.pop()
             t = node.type
 
             if t in ("identifier", "shorthand_property_identifier_pattern"):
                 self._bind(self.pf.text(node), value)
+                self._set_kind(self.pf.text(node), slot_kind, slot_group)
 
             elif t == "object_pattern":
                 for child in reversed(node.named_children):
                     if child.type == "shorthand_property_identifier_pattern":
-                        work.append((child, *child_state(value, path, self.pf.text(child))))
+                        work.append((child, *child_state(value, path, self.pf.text(child)), slot_kind, slot_group))
                     elif child.type == "pair_pattern":
                         key_node = child.child_by_field_name("key")
                         value_pat = child.child_by_field_name("value")
                         if value_pat is None:
                             continue
                         key = self._pattern_key(key_node)
-                        work.append((value_pat, *child_state(value, path, key)))
+                        work.append((value_pat, *child_state(value, path, key), slot_kind, slot_group))
                     elif child.type == "object_assignment_pattern":
                         # `{ a = dflt }`: compute the slot's own state now (it
                         # depends only on the value), but defer the default to
@@ -962,29 +1709,34 @@ class FunctionTaintAnalyzer:
                         if left is None:
                             continue
                         key = self.pf.text(left) if left.type == "shorthand_property_identifier_pattern" else None
-                        work.append((child, *child_state(value, path, key)))
+                        work.append((child, *child_state(value, path, key), slot_kind, slot_group))
                     elif child.type == "rest_pattern" and child.named_children:
                         # `...rest` holds the remaining own properties of the value.
-                        work.append((child.named_children[0], value, None))
+                        work.append((child.named_children[0], value, None, slot_kind, slot_group))
 
             elif t == "array_pattern":
                 # Elements of a tainted iterable are tainted. Index access adds no
                 # path segment (`process.argv[2]` flattens to `process.argv`), so
                 # elements keep the parent's access path.
                 for child in reversed(node.named_children):
-                    work.append((child, value, path))
+                    work.append((child, value, path, slot_kind, slot_group))
 
             elif t == "rest_pattern" and node.named_children:
-                work.append((node.named_children[0], value, path))
+                work.append((node.named_children[0], value, path, slot_kind, slot_group))
 
             elif t in ("assignment_pattern", "object_assignment_pattern"):
                 left = node.child_by_field_name("left")
                 if left is not None:
-                    work.append((left, self._with_default(value, node.child_by_field_name("right")), path))
+                    default = node.child_by_field_name("right")
+                    default_kind = self._kind_if_tracked(default) if default is not None else slot_kind
+                    dg, dd = self._group_info_if_tracked(default)
+                    default_group = (self._union(slot_group[0], dg), slot_group[1] or dd)
+                    work.append((left, self._with_default(value, default), path,
+                                 self._join_kinds(slot_kind, default_kind), default_group))
 
             elif t in ("member_expression", "subscript_expression"):
                 # Assignment destructuring into a property: `({ a: o.p } = r)`.
-                self._record_store(node, value)
+                self._record_store(node, value, slot_kind, slot_group)
 
             # Anything else (e.g. TS-only pattern wrappers) is left unbound.
 
@@ -1026,17 +1778,30 @@ class FunctionTaintAnalyzer:
         if left is None or right is None:
             return
         value = self._expr_taint(right)
+        op = node.child_by_field_name("operator")
+        is_in = op is not None and op.type == "in"
         if not value.is_clean:
-            op = node.child_by_field_name("operator")
-            kind = "key" if op is not None and op.type == "in" else "element"
+            kind = "key" if is_in else "element"
             value = labels.map_origins(value, lambda desc: f"{kind} of {desc}")
+        # A key or element is not the iterated object: `sql-bound` is dropped.
+        value = labels.drop_kind(value, SQL_BOUND_KIND)
+        # Keys are strings; elements of a PLAIN value are PLAIN.
+        # An element of a value holding fragments may be one of them.
+        if is_in:
+            item_kind: str | None = _PLAIN
+            item_group: _GroupInfo = (None, False)
+        else:
+            item_kind = _PLAIN if self._kind_if_tracked(right) == _PLAIN else None
+            g, _ = self._group_info_if_tracked(right)
+            item_group = (g, g is not None)
         if left.type == "identifier":
             self._bind(self.pf.text(left), value)
+            self._set_kind(self.pf.text(left), item_kind, item_group)
         elif left.type in ("member_expression", "subscript_expression"):
-            self._record_store(left, value)
+            self._record_store(left, value, item_kind, item_group)
         else:
             # Element/key of `right`: no extra access-path segment applies.
-            self._bind_pattern(left, None, taint=value)
+            self._bind_pattern(left, None, taint=value, kind=item_kind, group=item_group)
 
     # -- assignments -------------------------------------------------------
 
@@ -1069,6 +1834,9 @@ class FunctionTaintAnalyzer:
         value_node = current  # innermost right-hand side (None on parse errors)
 
         taint = self._expr_taint(value_node) if value_node is not None else CLEAN
+        # Kind of the value passed along the chain (P1 phase 2B-2a).
+        kind = self._kind_if_tracked(value_node) if value_node is not None else None
+        group = self._group_info_if_tracked(value_node)
         # Value node usable for destructuring access paths; only valid while
         # every link so far passed the value through unchanged (plain `=`).
         path_value: Node | None = value_node
@@ -1081,24 +1849,55 @@ class FunctionTaintAnalyzer:
             if left is None:
                 continue
             incoming = taint
+            # Arithmetic `op=` (`+=`, `-=`, ...) yields a primitive: a
+            # fragment operand is converted, so `sql-bound` is dropped and
+            # the result is PLAIN. Logical `||=`, `&&=`, `??=` may store the
+            # right-hand value itself: kinds join.
+            arithmetic = False
+            if augmented:
+                op = link.child_by_field_name("operator")
+                arithmetic = op is None or op.type not in _LOGICAL_ASSIGN_OPS
+                if arithmetic:
+                    incoming = labels.drop_kind(incoming, SQL_BOUND_KIND)
+            old_kind = self._kinds.get(self.pf.text(left)) if left.type == "identifier" else None
+            if not augmented:
+                stored_kind = kind
+                stored_group = group
+            elif arithmetic:
+                stored_kind = _PLAIN
+                stored_group = (None, False)
+            else:
+                stored_kind = self._join_kinds(old_kind, kind)
+                if left.type == "identifier":
+                    old_name = self.pf.text(left)
+                    stored_group = (self._union(self._group_of.get(old_name), group[0]),
+                                    old_name in self._may_be or group[1])
+                else:
+                    stored_group = group
 
             if left.type in ("member_expression", "subscript_expression"):
                 self._check_property_assignment_sink(link, left, None, taint=incoming)
-                self._record_store(left, incoming)
+                self._record_store(left, incoming, stored_kind, stored_group)
             elif left.type in ("object_pattern", "array_pattern"):
-                self._bind_pattern(left, path_value, taint=incoming)
+                self._bind_pattern(left, path_value, taint=incoming, kind=stored_kind, group=stored_group)
             elif left.type == "identifier":
                 if augmented:
                     self._taint_weak(self.pf.text(left), incoming)  # old op new
                 else:
                     self._bind(self.pf.text(left), incoming)       # definite replace
+                self._set_kind(self.pf.text(left), stored_kind, stored_group)
 
             if augmented:
                 # `t op= v` evaluates to (old t) op v. The target has just
                 # been joined with `incoming`, so reading it back gives that.
                 if incoming.live != labels.ALL_CLASSES:
                     taint = labels.join(incoming, self._expr_taint(left))
+                if arithmetic:
+                    taint = labels.drop_kind(taint, SQL_BOUND_KIND)
                 path_value = None
+            if augmented:
+                kind = stored_kind  # the link's value is the combined one
+                group = stored_group
 
     # -- driver --------------------------------------------------------
 
@@ -1135,6 +1934,8 @@ class FunctionTaintAnalyzer:
 
         elif t == "call_expression":
             self._check_call_sink(node)
+            if self._track_kinds and (self._kinds or self._group_of):
+                self._call_side_effects(node)
 
         elif t == "new_expression":
             self._check_new_sink(node)

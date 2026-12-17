@@ -30,7 +30,7 @@ from __future__ import annotations
 from typing import NamedTuple
 
 from sast.models import VulnClass
-from sast.rules.sinks_sources import TAINT_CLASSES
+from sast.rules.sinks_sources import SQL_BOUND_KIND, SQL_BOUND_NEUTRALIZES, TAINT_CLASSES
 
 CLASS_BIT: dict[VulnClass, int] = {c: 1 << i for i, c in enumerate(TAINT_CLASSES)}
 CLASS_INDEX: dict[VulnClass, int] = {c: i for i, c in enumerate(TAINT_CLASSES)}
@@ -75,6 +75,8 @@ class Taint(NamedTuple):
 
 
 CLEAN = Taint(0, (), _NO_ORIGINS)
+
+_SQL_BOUND_MASK: int = class_mask(SQL_BOUND_NEUTRALIZES)
 
 
 def source(desc: str) -> Taint:
@@ -154,6 +156,30 @@ def preserve(t: Taint, keeps_kind) -> Taint:
         else:
             live |= bits
     return _normalize(live, kept, t.origins)
+
+
+def bind_sql(t: Taint) -> Taint:
+    """`t` is sent to a SQL library as a bound parameter (P1 phase 2B-2a).
+
+    Like any sanitizer (`coerce`), the raw value is restored first: building a
+    fragment is not an identity-preserving operation, so a numeric- or
+    boolean-sanitized value loses that guarantee here. Then SQLI -- and only
+    SQLI -- moves to sanitized-by-`sql-bound`; every other class stays live."""
+    return coerce(t, SQL_BOUND_KIND, _SQL_BOUND_MASK)
+
+
+def drop_kind(t: Taint, kind: str) -> Taint:
+    """Restore the classes sanitized by `kind` only; other kinds are kept."""
+    if not t.sanitized:
+        return t
+    return preserve(t, lambda k: k != kind)
+
+
+def keep_only_kind(t: Taint, kind: str) -> Taint:
+    """Restore every sanitized kind except `kind`."""
+    if not t.sanitized:
+        return t
+    return preserve(t, lambda k: k == kind)
 
 
 def map_origins(t: Taint, fn) -> Taint:

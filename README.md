@@ -205,6 +205,26 @@ a production-grade one. Concretely:
   - **Raw-SQL APIs are sinks:** Prisma `$queryRawUnsafe` / `$executeRawUnsafe`,
     Knex `whereRaw` / `orderByRaw` / ... (by name), and `knex.raw` /
     postgres.js `sql.unsafe` (only on a client traced to that package).
+  - **Knex bindings are bound parameters, for SQL only.** In
+    `knex.raw(sql, bindings)` on a traced Knex instance, a binding that is
+    provably a plain value (a literal, request data, `String(x)`, `x.trim()`,
+    an array/object of such values, ...) cannot inject SQL, but it keeps its
+    taint for every other class: `eval(knex.raw('x', [req.query.a]))` is
+    reported, and so is `res.send(await knex.raw('select ?', [id]))`. Earlier
+    sanitization (`Number(x)`) does not survive the fragment. A binding that
+    may itself be a SQL fragment — another `knex.raw(...)`, or anything the
+    analyser cannot classify, such as the result of an unknown call — may be
+    spliced into the SQL by Knex, so it is checked as SQL text (conservative:
+    `knex.raw('?', [await parse(req.query.a)])` is reported). The fragment
+    object stays SQL-safe only while passed around as is; reading its
+    properties (`r.sql`), converting it to a string, awaiting it or passing
+    it to an unknown function makes its bindings count as SQL again. A
+    fragment is mutable (`r.wrap(before, after)`, `r.sql = ...`): a mutation
+    through *any* name that may refer to it — an alias, a container element,
+    a `wrap()` chain — taints every such name (one alias group per
+    `knex.raw` call site; groups that may mix are merged, which can add
+    findings but never drops one). Not seen: mutations inside a nested
+    function or a callee, and fragments stored through a `Map`/`Set`.
   - A tagged call on a sink (`` db.query`…${x}` ``) checks every
     substitution. Tagged SQL templates (`` sql`…` ``, `Prisma.sql`) are not
     trusted yet.
