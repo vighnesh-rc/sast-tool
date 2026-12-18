@@ -156,6 +156,11 @@ SQL_MODULE_FAMILIES: dict[str, str] = {
     "postgres": "postgres",
     "knex": "knex",
     "@prisma/client": "prisma",
+    # P1 phase 2B-2b-1. Neither creates a client object: sql-template-strings
+    # exports the SQL tag (SQL_TAG_BUILDERS), sqlstring a raw-SQL helper
+    # (RAW_SQL_OBJECT_HELPERS).
+    "sql-template-strings": "sqlts",
+    "sqlstring": "sqlstring",
 }
 
 
@@ -272,9 +277,17 @@ SQL_FRAGMENT_BUILDERS: dict[tuple[str, str], FragmentSpec] = {
 #             Its arguments add no taint to the fragment or its results.
 #   execute:  runs the query and returns a Promise (not the fragment); the
 #             SQL is not changed.
+#   append:   (P1 phase 2B-2b-1) returns the fragment itself; an argument
+#             that is a fragment of the same kind is composed (its SQL text
+#             is spliced, its values stay bound); any other argument is
+#             concatenated into the SQL as raw text. Unlike sql-text, the
+#             effect of a non-literal argument is known exactly, so the
+#             fragment keeps its kind and just gains that argument's taint
+#             as SQL text.
 FRAGMENT_METHOD_SQL_TEXT = "sql-text"
 FRAGMENT_METHOD_CONFIG = "config"
 FRAGMENT_METHOD_EXECUTE = "execute"
+FRAGMENT_METHOD_APPEND = "append"
 
 FRAGMENT_METHODS: dict[str, dict[str, str]] = {
     # Verified against knex master, lib/raw.js and
@@ -297,11 +310,75 @@ FRAGMENT_METHODS: dict[str, dict[str, str]] = {
         "finally": FRAGMENT_METHOD_EXECUTE,      # this.then().finally(...)
         "asCallback": FRAGMENT_METHOD_EXECUTE,   # returns this.then()
     },
+    # Verified against sql-template-strings 2.2.2 index.js / index.d.ts:
+    "sqlts.statement": {
+        # `if (statement instanceof SQLStatement) { ...merge strings, push
+        # values... } else { this.strings[this.strings.length - 1] +=
+        # statement } return this` -- only the first argument is used.
+        "append": FRAGMENT_METHOD_APPEND,
+        "setName": FRAGMENT_METHOD_CONFIG,   # `this.name = name; return this` (pg statement name)
+        "useBind": FRAGMENT_METHOD_CONFIG,   # moves values <-> bind; returns this
+        # Not thenable: `await statement` is the statement (and, like any
+        # await, drops `sql-bound`: conservative).
+    },
 }
 
 # Config methods that are getters when called without arguments (they then
 # return the setting, not the fragment).
 FRAGMENT_GETTERS_WITHOUT_ARGS: frozenset[str] = frozenset({"queryContext"})
+
+# Properties of a fragment that are its SQL *text* with placeholders
+# (P1 phase 2B-2b-1). The text holds only the fragment's literal SQL,
+# placeholders and anything appended as raw text -- never the bound values --
+# so reading it keeps the fragment's taint as is (its `sql-bound` state
+# included), unlike any other property read. Applied only when the object is
+# known to be a fragment of that kind.
+FRAGMENT_TEXT_GETTERS: dict[str, frozenset[str]] = {
+    # get text() -> strings joined with $1..$n; get sql() -> joined with ?;
+    # get query() -> this.bind ? this.text : this.sql.
+    "sqlts.statement": frozenset({"text", "sql", "query"}),
+}
+
+
+@dataclass(frozen=True)
+class TagSpec:
+    """A SQL template tag (P1 phase 2B-2b-1): `` tag`...${v}...` `` returns a
+    fragment of `fragment_kind`. The literal parts are SQL text written in
+    the code. Every substitution is a value the library binds as a
+    parameter -- the tag never splices one into the SQL (see
+    RAW_SQL_OBJECT_HELPERS for what a client may still do with it)."""
+    fragment_kind: str
+    family: str
+
+
+# Keyed by the origin-resolved value of the tag expression (origins.py):
+# ("module", family, path). Never matched by name.
+SQL_TAG_BUILDERS: dict[tuple, TagSpec] = {
+    # sql-template-strings 2.2.2: `module.exports = SQL; module.exports.SQL =
+    # SQL; module.exports.default = SQL`, and `function SQL(strings) { return
+    # new SQLStatement(strings.slice(0), Array.from(arguments).slice(1)) }` --
+    # values (even nested SQLStatements) are only stored, never inlined.
+    ("module", "sqlts", ()): TagSpec("sqlts.statement", "sqlts"),
+    ("module", "sqlts", ("SQL",)): TagSpec("sqlts.statement", "sqlts"),
+    ("module", "sqlts", ("default",)): TagSpec("sqlts.statement", "sqlts"),
+}
+
+# Raw-SQL objects (P1 phase 2B-2b-1). mysql / mysql2 `query()` format values
+# into the SQL on the client with sqlstring, whose escape() inserts
+# `String(val.toSqlString())` unescaped -- and escapes arrays and object
+# values element by element, so a raw object nested in one is raw too. A
+# template-tag substitution that may be such an object is therefore treated
+# as SQL text, not as a bound value:
+#   * a call of one of these (origin-verified, e.g. `import { raw } from 'mysql'`);
+RAW_SQL_OBJECT_HELPERS: frozenset[tuple] = frozenset({
+    ("module", "mysql", ("raw",)),
+    ("module", "mysql2", ("raw",)),
+    ("module", "sqlstring", ("raw",)),
+})
+#   * any `<receiver>.raw(...)` call (name match: it can only add findings);
+RAW_SQL_OBJECT_METHOD = "raw"
+#   * an object literal with a member of this name.
+RAW_SQL_OBJECT_MEMBER = "toSqlString"
 
 # --- Sanitizers ---------------------------------------------------------------
 # Sanitization is vulnerability-class-specific. Each sanitizer has a *kind*
