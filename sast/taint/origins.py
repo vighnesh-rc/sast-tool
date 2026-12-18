@@ -167,7 +167,8 @@ class Origins:
     """Resolved origins for one file."""
 
     def __init__(self, names: dict[str, Value], require_trusted: bool, pf: ParsedFile | None,
-                 work: int = 0, source_scans: int = 0, regex_width: int = 0):
+                 work: int = 0, source_scans: int = 0, regex_width: int = 0,
+                 families: frozenset[str] = frozenset()):
         self._names = names
         self._require_trusted = require_trusted
         self._pf = pf
@@ -180,6 +181,11 @@ class Origins:
         # roughly (names in it) x (source length), so this is bounded by
         # _MAX_REGEX_NAMES * _MAX_SCAN_ROUNDS.
         self.regex_width = regex_width
+        # Library families this file imports or requires (by package name
+        # only; whether any name stays trusted is decided separately). Lets
+        # the tracker skip family-specific bookkeeping in files that cannot
+        # contain that library's objects.
+        self.families = families
 
     def resolve(self, node: Node | None) -> Value | None:
         """The recognised value of an expression, or None."""
@@ -232,6 +238,7 @@ def resolve_origins(pf: ParsedFile, is_binding: Callable[[Node, Node], bool]) ->
 
     defs: dict[str, list[_Def]] = {}
     uses_require = False
+    families: set[str] = set()
 
     def add_def(name: str, d: _Def):
         defs.setdefault(name, []).append(d)
@@ -298,8 +305,10 @@ def resolve_origins(pf: ParsedFile, is_binding: Callable[[Node, Node], bool]) ->
         if parent is None:
             continue
         if parent.type == "import_statement" and _same(parent.child_by_field_name("source"), string_node):
+            families.add(family)
             worklist.extend(_import_bindings(parent, family, pf, add_def))
         elif parent.type == "import_require_clause":
+            families.add(family)
             ident = _first_operand(parent)
             if ident is not None and ident.type == "identifier":
                 add_def(pf.text(ident), ("value", ("module", family, ())))
@@ -310,6 +319,7 @@ def resolve_origins(pf: ParsedFile, is_binding: Callable[[Node, Node], bool]) ->
             fn = call.child_by_field_name("function")
             if fn is not None and _require_module(fn, parent, pf) is not None:
                 uses_require = True
+                families.add(family)
                 worklist.extend(record_declarator(call))
 
     # 2. Follow derived names (`const pool = new Pool()`) and count every
@@ -417,7 +427,8 @@ def resolve_origins(pf: ParsedFile, is_binding: Callable[[Node, Node], bool]) ->
             on_stack.discard(name)
 
     names = {n: v for n, v in resolved.items() if v is not None}
-    return Origins(names, require_trusted, pf, work + copy_cost[0], source_scans, regex_width)
+    return Origins(names, require_trusted, pf, work + copy_cost[0], source_scans, regex_width,
+                   frozenset(families))
 
 
 _MAX_SCAN_ROUNDS = 8

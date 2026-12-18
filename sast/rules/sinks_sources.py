@@ -233,15 +233,75 @@ PROVENANCE_SINKS: dict[tuple[str, str], SinkDef] = {
 }
 
 
-# SQL-fragment builders on a recognised object: the call returns a SQL
-# fragment whose text is one argument (index given here); the other arguments
-# are parameter bindings, escaped by the library, so they do not taint the
-# returned fragment. Only applied when the origin resolver (origins.py) traces
-# the receiver to the package -- never to other objects or methods named
-# `raw`. Mapped to the index of the SQL-text argument.
-SQL_FRAGMENT_BUILDERS: dict[tuple[str, str], int] = {
-    ("knex.instance", "raw"): 0,     # knex.raw(sql, bindings) -> Raw
+@dataclass(frozen=True)
+class FragmentSpec:
+    """A SQL-fragment builder on a recognised object (P1 phase 2B-2a).
+
+    The call returns a library fragment object. Argument `text_index` is SQL
+    text; every argument from `bindings_from` on is a binding. A binding is
+    either a plain value -- sent as a bound parameter, so it cannot change the
+    SQL (its SQLI taint becomes `sql-bound`, every other class stays live) --
+    or a fragment of the same library, which the library splices into the SQL
+    as text. A binding that cannot be shown to be a plain value is treated as
+    possibly spliced (see FunctionTaintAnalyzer._kind in tracker.py)."""
+    text_index: int
+    bindings_from: int
+    fragment_kind: str    # the kind of value the call returns (tracker.py)
+
+
+# Only applied when the origin resolver (origins.py) traces the receiver to
+# the package -- never to other objects or methods named `raw`.
+SQL_FRAGMENT_BUILDERS: dict[tuple[str, str], FragmentSpec] = {
+    # knex.raw(sql, bindings) -> Raw. Knex inlines a Raw passed as a binding
+    # as SQL with its own bindings (knexjs.org/guide/raw.html). Arguments
+    # after the bindings are treated as bindings too (conservative).
+    ("knex.instance", "raw"): FragmentSpec(text_index=0, bindings_from=1, fragment_kind="knex.raw"),
 }
+
+# Methods of a fragment object whose semantics are known (P1 phase 2B-2a),
+# per fragment kind. Any other method called with arguments on a fragment is
+# treated as a mutation of unknown effect (kind voided, arguments' taint
+# joined into the fragment as SQL text). Categories:
+#   sql-text: the arguments become SQL text of the fragment, and the method
+#             returns the fragment itself. Identity is kept only when every
+#             argument is literal SQL text written in the code; otherwise it
+#             is a mutation as above.
+#   config:   stores a setting that never becomes SQL text, a binding or
+#             query-result data, and returns the fragment itself (with no
+#             arguments too, unless listed in FRAGMENT_GETTERS_WITHOUT_ARGS).
+#             Its arguments add no taint to the fragment or its results.
+#   execute:  runs the query and returns a Promise (not the fragment); the
+#             SQL is not changed.
+FRAGMENT_METHOD_SQL_TEXT = "sql-text"
+FRAGMENT_METHOD_CONFIG = "config"
+FRAGMENT_METHOD_EXECUTE = "execute"
+
+FRAGMENT_METHODS: dict[str, dict[str, str]] = {
+    # Verified against knex master, lib/raw.js and
+    # lib/builder-interface-augmenter.js (Raw extends EventEmitter):
+    "knex.raw": {
+        # `this._wrappedBefore = before; this._wrappedAfter = after; return
+        # this;` -- toSQL concatenates them around the SQL as raw text.
+        "wrap": FRAGMENT_METHOD_SQL_TEXT,
+        # `set(sql, bindings)` replaces the SQL: deliberately not listed
+        # (a mutation of unknown effect).
+        "timeout": FRAGMENT_METHOD_CONFIG,       # sets _timeout / _cancelOnTimeout
+        "options": FRAGMENT_METHOD_CONFIG,       # pushes driver options
+        "connection": FRAGMENT_METHOD_CONFIG,    # sets the connection to use
+        "debug": FRAGMENT_METHOD_CONFIG,         # sets the _debug flag
+        "transacting": FRAGMENT_METHOD_CONFIG,   # switches to the transaction's client
+        "queryContext": FRAGMENT_METHOD_CONFIG,  # context for wrapIdentifier hooks
+        "on": FRAGMENT_METHOD_CONFIG,            # EventEmitter listener
+        "then": FRAGMENT_METHOD_EXECUTE,         # client.runner(this).run().then(...)
+        "catch": FRAGMENT_METHOD_EXECUTE,        # this.then().catch(...)
+        "finally": FRAGMENT_METHOD_EXECUTE,      # this.then().finally(...)
+        "asCallback": FRAGMENT_METHOD_EXECUTE,   # returns this.then()
+    },
+}
+
+# Config methods that are getters when called without arguments (they then
+# return the setting, not the fragment).
+FRAGMENT_GETTERS_WITHOUT_ARGS: frozenset[str] = frozenset({"queryContext"})
 
 # --- Sanitizers ---------------------------------------------------------------
 # Sanitization is vulnerability-class-specific. Each sanitizer has a *kind*
@@ -297,6 +357,16 @@ COERCIONS: tuple[CoercionDef, ...] = (
         rationale="output is exactly `true` or `false`",
     ),
 )
+
+# A value passed to a SQL library as a *bound parameter* (P1 phase 2B-2a) is
+# sent separately from the SQL text, so it cannot change the statement: SQL
+# injection is neutralized. Nothing else is -- the value is unchanged and may
+# still reach an HTML, shell, path, URL or code sink (e.g. through the
+# fragment object or the query's results). This kind is deliberately absent
+# from PRESERVING_METHODS / PRESERVING_FUNCTIONS: any call, method, member
+# read, string conversion or await on the fragment restores SQLI.
+SQL_BOUND_KIND = "sql-bound"
+SQL_BOUND_NEUTRALIZES: frozenset[VulnClass] = frozenset({VulnClass.SQLI})
 
 # Global-object prefixes under which the built-ins above are also reachable
 # (`window.parseInt`, `globalThis.Number`).
