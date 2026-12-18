@@ -35,10 +35,12 @@ from sast.parser import ParsedFile, ancestors
 from sast.rules.sinks_sources import (
     COERCIONS,
     FRAGMENT_GETTERS_WITHOUT_ARGS,
+    FRAGMENT_METHOD_APPEND,
     FRAGMENT_METHOD_CONFIG,
     FRAGMENT_METHOD_EXECUTE,
     FRAGMENT_METHOD_SQL_TEXT,
     FRAGMENT_METHODS,
+    FRAGMENT_TEXT_GETTERS,
     GLOBAL_OBJECT_NAMES,
     GUARDED_BUILTIN_NAMES,
     PRESERVING_FUNCTIONS,
@@ -46,13 +48,18 @@ from sast.rules.sinks_sources import (
     PROVENANCE_SINKS,
     QUERY_CONFIG_SHAPES,
     RADIX_RESTRICTED_METHODS,
+    RAW_SQL_OBJECT_HELPERS,
+    RAW_SQL_OBJECT_MEMBER,
+    RAW_SQL_OBJECT_METHOD,
     SINKS,
     SOURCES,
     SQL_BOUND_KIND,
     SQL_FRAGMENT_BUILDERS,
+    SQL_TAG_BUILDERS,
     FragmentSpec,
     SinkDef,
     SourceDef,
+    TagSpec,
 )
 from sast.taint import labels
 from sast.taint.labels import CLEAN, Taint
@@ -127,9 +134,21 @@ _KIND_FROM_NODE = object()  # _bind_pattern default: classify the value node
 _LOGICAL_ASSIGN_OPS = {"||=", "&&=", "??="}
 _LOGICAL_BINARY_OPS = {"||", "&&", "??"}
 
+# Library families with SQL template tags (P1 phase 2B-2b-1).
+_TAG_FAMILIES = frozenset(spec.family for spec in SQL_TAG_BUILDERS.values())
+
 # Library families whose objects can build fragments (entity "knex.instance"
-# belongs to family "knex").
-_FRAGMENT_FAMILIES = frozenset(entity.split(".")[0] for entity, _ in SQL_FRAGMENT_BUILDERS)
+# belongs to family "knex"), or that export a SQL template tag.
+_FRAGMENT_FAMILIES = frozenset(entity.split(".")[0] for entity, _ in SQL_FRAGMENT_BUILDERS) | _TAG_FAMILIES
+
+_ALL_TEXT_GETTERS: frozenset[str] = frozenset().union(*FRAGMENT_TEXT_GETTERS.values())
+
+# Value kind of a raw-SQL object (RAW_SQL_OBJECT_HELPERS): a client that
+# formats values into the SQL inserts it unescaped. Only assigned in files
+# with a SQL template tag, where it decides whether a substitution is SQL
+# text. Never a fragment kind: it does not take part in fragment methods,
+# alias groups or mutation tracking.
+_RAW_SQL_OBJECT = "raw-sql-object"
 
 _ASSIGNMENT_TYPES = ("assignment_expression", "augmented_assignment_expression")
 
@@ -457,6 +476,9 @@ class FunctionTaintAnalyzer:
         # needed only to classify bindings of a recognised builder call).
         self._kinds: dict[str, str] = {}
         self._track_kinds: bool = bool(self._origins.families & _FRAGMENT_FAMILIES)
+        # The file imports a library with a SQL template tag (P1 phase
+        # 2B-2b-1); implies _track_kinds.
+        self._tags_present: bool = bool(self._origins.families & _TAG_FAMILIES)
         # Work counter for kind classification (separate from
         # eval_node_visits so existing bounds are unaffected).
         self.kind_node_visits: int = 0
@@ -489,6 +511,15 @@ class FunctionTaintAnalyzer:
         # does not change: every write to _kinds, _group_of or
         # _group_mutated and every union goes through _kind_state_changed.
         self._chain_kind_memo: dict[tuple[int, int], str | None] = {}
+        # Value of each `append` call on a known fragment (P1 phase 2B-2b-1),
+        # recorded when an evaluation finishes it. A nested append is part of
+        # its enclosing append's argument, which _call_side_effects evaluates;
+        # reusing the inner value when the walker reaches the inner call (and
+        # evaluates *its* argument) keeps n nested appends linear instead of
+        # quadratic. A node is only evaluated while its own statement is
+        # processed, so the value is the one at that point of the program
+        # (the call's runtime value, before the statement's later effects).
+        self._append_memo: dict[tuple[int, int], Taint] = {}
 
     # -- taint evaluation -----------------------------------------------
 
@@ -544,13 +575,16 @@ class FunctionTaintAnalyzer:
                 continue
             stack.pop()
             value = self._finish(frame)
+            if len(frame) > 5:
+                self._append_memo[frame[5]] = value     # an `append` call (see __init__)
             if not stack:
                 return value
             parent = stack[-1]
             parent[3] = self._contribute(parent, parent[2] - 1, value)
         return CLEAN  # unreachable
 
-    # A frame is [mode, children, next_child_index, accumulator, extra].
+    # A frame is [mode, children, next_child_index, accumulator, extra], plus
+    # a memo key for `append` calls (see _append_memo).
 
     def _plan(self, node: Node):
         """A leaf `Taint`, or a new frame for a node whose value depends on
@@ -586,7 +620,13 @@ class FunctionTaintAnalyzer:
             # property of a SQL fragment (`r.sql`, `r.bindings`) is not the
             # fragment, so its `sql-bound` guarantee is dropped (_STRIP_SQL).
             obj = node.child_by_field_name("object")
-            return [_JOIN, [obj], 0, CLEAN, _STRIP_SQL] if obj is not None else CLEAN
+            if obj is None:
+                return CLEAN
+            if t == "member_expression" and self._is_fragment_text_getter(node, obj):
+                # `statement.text`: the SQL text with placeholders -- never
+                # the bound values -- so the fragment's taint as is.
+                return [_JOIN, [obj], 0, CLEAN, None]
+            return [_JOIN, [obj], 0, CLEAN, _STRIP_SQL]
 
         if t == "call_expression":
             return self._plan_call(node)
@@ -605,6 +645,13 @@ class FunctionTaintAnalyzer:
 
         if t in _LITERAL_NODE_TYPES:
             return CLEAN
+
+        if t == "object" and self._tags_present and self._has_raw_sql_member(node):
+            # A raw-SQL object (`{ toSqlString: () => s }`) stands for the
+            # text its toSqlString returns, so that function's body counts
+            # as part of the value (every value it mentions: captured
+            # variables are ever-tainted). Other members as usual.
+            return [_JOIN, self._raw_object_children(node), 0, CLEAN, _STRIP_SQL]
 
         if t in FUNCTION_NODE_TYPES:
             # A function *value* is not tainted data just because its body
@@ -632,6 +679,18 @@ class FunctionTaintAnalyzer:
         callee = node.child_by_field_name("function")
         args_node = node.child_by_field_name("arguments")
         args = list(args_node.named_children) if args_node is not None else []
+
+        if self._tags_present and args_node is not None and args_node.type == "template_string" \
+                and self._tag_spec(node) is not None:
+            # `` SQL`... ${v} ...` `` with an origin-verified tag: the literal
+            # parts are SQL text written in the code (clean); every
+            # substitution is a bound value (`sql-bound`: SQLI neutralized,
+            # every other class live), except one that may be a raw-SQL
+            # object, which a client may insert unescaped (SQL text).
+            pairs = self._tag_children(args_node)
+            if not pairs:
+                return CLEAN
+            return [_SQL_FRAGMENT, [c for c, _ in pairs], 0, CLEAN, tuple(r for _, r in pairs)]
 
         builtin = self._trusted_builtin_path(callee)
         if builtin is not None:
@@ -670,6 +729,16 @@ class FunctionTaintAnalyzer:
                 # then/catch/...: a Promise, the unknown-call rule below.
                 if fm[0] == FRAGMENT_METHOD_SQL_TEXT:
                     return [_SQL_FRAGMENT, [fm[2], *fm[3]], 0, CLEAN, (_ROLE_SELF,) + (_ROLE_OTHER,) * len(fm[3])]
+                if fm[0] == FRAGMENT_METHOD_APPEND:
+                    # `q.append(x)` is q itself plus x: composed if x is a
+                    # fragment of the same kind (its SQL text spliced, its
+                    # values still bound), else raw SQL text (restored).
+                    key = (node.start_byte, node.end_byte)
+                    memo = self._append_memo.get(key)
+                    if memo is not None:
+                        return memo
+                    return [_SQL_FRAGMENT, [fm[2], *fm[3]], 0, CLEAN,
+                            (_ROLE_SELF,) + tuple(self._append_arg_role(a, fm[1]) for a in fm[3]), key]
                 return [_SQL_FRAGMENT, [fm[2]], 0, CLEAN, (_ROLE_SELF,)]
             # A method call on a tainted receiver returns tainted data
             # (`s.trim()`, `s.split(",")`, ...): the receiver is joined like
@@ -709,6 +778,186 @@ class FunctionTaintAnalyzer:
         args_node = call.child_by_field_name("arguments")
         args = list(args_node.named_children) if args_node is not None else []  # as _plan_call
         return self._fragment_spec(callee.child_by_field_name("object"), method, args_node, args)
+
+    # -- SQL template tags (P1 phase 2B-2b-1) ---------------------------------
+
+    def _tag_spec(self, call: Node) -> TagSpec | None:
+        """The TagSpec when `call` is a tagged template whose tag the origin
+        resolver traces to a SQL tag builder (SQL_TAG_BUILDERS); None for
+        any other call -- in particular a look-alike or unverified tag, and
+        the tag called without a template (`SQL('...' + x)`)."""
+        if not self._tags_present:
+            return None
+        args_node = call.child_by_field_name("arguments")
+        if args_node is None or args_node.type != "template_string":
+            return None
+        value = self._origins.resolve(call.child_by_field_name("function"))
+        return SQL_TAG_BUILDERS.get(value) if value is not None else None
+
+    def _tag_children(self, template: Node) -> list[tuple[Node, int]]:
+        """The substitutions of a verified tag's template with their roles:
+        _ROLE_BIND, or _ROLE_SPLICE_UNKNOWN (SQL text, restored) for one that
+        may be a raw-SQL object. An UNKNOWN value is bound: the tag stores
+        every value as a parameter."""
+        pairs: list[tuple[Node, int]] = []
+        for sub in template.named_children:
+            if sub.type != "template_substitution":
+                continue
+            expr = next((c for c in sub.named_children if c.type != "comment"), None)
+            if expr is None:
+                continue
+            pairs.append((expr, _ROLE_SPLICE_UNKNOWN if self._may_be_raw_sql_object(expr) else _ROLE_BIND))
+        return pairs
+
+    def _append_arg_role(self, arg: Node, kinds: frozenset[str]) -> int:
+        """Role of an argument of a known `append`: a fragment of a kind that
+        has `append` is composed (_ROLE_SPLICE_FRAGMENT); anything else --
+        including an UNKNOWN value -- is concatenated as SQL text (_ROLE_OTHER)."""
+        return _ROLE_SPLICE_FRAGMENT if self._kind(arg) in kinds else _ROLE_OTHER
+
+    def _is_fragment_text_getter(self, member: Node, obj: Node) -> bool:
+        """`obj.<p>` where `p` is a text getter (FRAGMENT_TEXT_GETTERS) of
+        the kind `obj` is known to be (`_kind`; never by name alone)."""
+        if not self._tags_present:
+            return False
+        prop = member.child_by_field_name("property")
+        if prop is None or prop.type != "property_identifier":
+            return False
+        name = self.pf.text(prop)
+        if name not in _ALL_TEXT_GETTERS:
+            return False
+        kind = self._kind(obj)
+        return kind is not None and name in FRAGMENT_TEXT_GETTERS.get(kind, ())
+
+    def _is_raw_sql_object_call(self, call: Node) -> bool:
+        """`<receiver>.raw(...)` (any receiver) or a call of an
+        origin-verified raw-SQL helper (`raw(x)` imported from mysql, mysql2
+        or sqlstring). Tagged calls are not: raw() takes a string.
+
+        Not a `.raw()` on a verified Knex instance (`_fragment_spec_of_call`):
+        a Knex Raw has no `toSqlString`, so sqlstring / sql-escaper escape it
+        as an ordinary object and pg JSON-encodes it -- never raw SQL text.
+        Its bindings are walked by `_may_be_raw_sql_object` instead, because
+        sqlstring escapes them one by one (a `mysql.raw` binding stays raw)."""
+        args_node = call.child_by_field_name("arguments")
+        if args_node is None or args_node.type != "arguments":
+            return False
+        callee = _unwrap_transparent(call.child_by_field_name("function"))
+        if callee is None:
+            return False
+        if callee.type == "member_expression":
+            prop = callee.child_by_field_name("property")
+            if prop is not None and prop.type == "property_identifier" \
+                    and self.pf.text(prop) == RAW_SQL_OBJECT_METHOD:
+                return self._fragment_spec_of_call(call) is None
+        value = self._origins.resolve(callee)
+        return value is not None and value in RAW_SQL_OBJECT_HELPERS
+
+    def _member_key(self, member: Node) -> str | None:
+        """The literal key of an object-literal member: `k`, `'k'`, `['k']`
+        (pair, method, getter/setter) or a shorthand `k`; None for computed
+        keys, spreads and anything else."""
+        mt = member.type
+        if mt == "shorthand_property_identifier":
+            return self.pf.text(member)
+        if mt not in ("pair", "method_definition"):
+            return None
+        key_node = member.child_by_field_name("key" if mt == "pair" else "name")
+        if key_node is not None and key_node.type == "computed_property_name":
+            key_node = next((c for c in key_node.named_children if c.type != "comment"), None)
+        return self._plain_key(key_node)
+
+    def _has_raw_sql_member(self, obj: Node) -> bool:
+        """An object literal with a `toSqlString` member: a method, a pair
+        (plain, quoted or literal computed key), a getter or a shorthand."""
+        return any(self._member_key(m) == RAW_SQL_OBJECT_MEMBER for m in obj.named_children)
+
+    def _raw_object_children(self, obj: Node) -> list[Node]:
+        """Children of a raw-SQL object literal for taint: its members, with
+        each `toSqlString` function replaced by the function's body."""
+        out: list[Node] = []
+        for member in obj.named_children:
+            if member.type == "comment":
+                continue
+            fn = None
+            if self._member_key(member) == RAW_SQL_OBJECT_MEMBER:
+                if member.type == "method_definition":
+                    fn = member
+                elif member.type == "pair":
+                    value = member.child_by_field_name("value")
+                    if value is not None and value.type in FUNCTION_NODE_TYPES:
+                        fn = value
+            body = fn.child_by_field_name("body") if fn is not None else None
+            out.append(body if body is not None else member)
+        return out
+
+    def _may_be_raw_sql_object(self, node: Node) -> bool:
+        """Whether a tag substitution may be (or contain, as an array element
+        or object value, which sqlstring escapes one by one) a raw-SQL
+        object: a raw-helper call, an object literal with `toSqlString`, or a
+        name assigned one (_RAW_SQL_OBJECT). Syntactic, through value
+        positions only (wrappers, await, ternary branches, `||`/`&&`/`??`,
+        the last sequence element, array elements, object values, the
+        arguments of a verified Knex fragment call). Anything
+        else -- an unknown call, a parameter, a member read -- is NOT taken
+        for one (D12: the tag binds every value). Iterative; each node is
+        examined at most once."""
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            self.kind_node_visits += 1
+            t = current.type
+            if t in _TRANSPARENT_TYPES or t == "await_expression":
+                inner = next((c for c in current.named_children if c.type != "comment"), None)
+                if inner is not None:
+                    stack.append(inner)
+            elif t == "ternary_expression":
+                for field in ("consequence", "alternative"):
+                    branch = current.child_by_field_name(field)
+                    if branch is not None:
+                        stack.append(branch)
+            elif t == "binary_expression":
+                op = current.child_by_field_name("operator")
+                if op is not None and op.type in _LOGICAL_BINARY_OPS:
+                    stack.extend(c for c in (current.child_by_field_name("left"),
+                                             current.child_by_field_name("right")) if c is not None)
+            elif t == "sequence_expression":
+                last = next((c for c in reversed(current.named_children) if c.type != "comment"), None)
+                if last is not None:
+                    stack.append(last)
+            elif t == "array":
+                for el in current.named_children:
+                    if el.type == "spread_element":
+                        el = next((c for c in el.named_children if c.type != "comment"), None)
+                    if el is not None and el.type != "comment":
+                        stack.append(el)
+            elif t == "object":
+                if self._has_raw_sql_member(current):
+                    return True
+                for member in current.named_children:
+                    if member.type == "pair":
+                        value = member.child_by_field_name("value")
+                        if value is not None:
+                            stack.append(value)
+                    elif member.type == "shorthand_property_identifier":
+                        stack.append(member)
+                    elif member.type == "spread_element":
+                        inner = next((c for c in member.named_children if c.type != "comment"), None)
+                        if inner is not None:
+                            stack.append(inner)
+            elif t == "call_expression":
+                if self._is_raw_sql_object_call(current):
+                    return True
+                if self._fragment_spec_of_call(current) is not None:
+                    # A verified Knex fragment is escaped as an object, but
+                    # sqlstring escapes its `bindings` array element by
+                    # element: a raw object among the arguments stays raw.
+                    args_node = current.child_by_field_name("arguments")
+                    stack.extend(a for a in args_node.named_children if a.type != "comment")
+            elif t in ("identifier", "shorthand_property_identifier"):
+                if self._kinds.get(self.pf.text(current)) == _RAW_SQL_OBJECT:
+                    return True
+        return False
 
     def _fragment_method(self, call: Node) -> tuple[str, frozenset[str], Node, list[Node]] | None:
         """`<receiver>.<m>(args)` where `m` is a fragment method of known
@@ -942,6 +1191,11 @@ class FunctionTaintAnalyzer:
                             return None
                     stack.append((el, False))
             elif t == "object":
+                if self._tags_present and self._has_raw_sql_member(current):
+                    # `{ toSqlString: () => s }`: a raw-SQL object, not data.
+                    if not frag_ok or not meet(_RAW_SQL_OBJECT):
+                        return None
+                    continue
                 if not meet(_PLAIN):
                     return None
                 for member in current.named_children:
@@ -990,11 +1244,17 @@ class FunctionTaintAnalyzer:
         inert built-in method (PRESERVING_METHODS) the receiver is pushed
         and "" returned (PLAIN iff the receiver is); None otherwise."""
         args_node = call.child_by_field_name("arguments")
-        if args_node is None or args_node.type != "arguments":
-            return None                         # tagged template: unknown semantics
+        if args_node is None:
+            return None
+        if args_node.type != "arguments":
+            # Tagged template: a verified SQL tag's fragment, else unknown.
+            tag = self._tag_spec(call)
+            return tag.fragment_kind if tag is not None else None
         spec = self._fragment_spec_of_call(call)
         if spec is not None:
             return spec.fragment_kind
+        if self._tags_present and self._is_raw_sql_object_call(call):
+            return _RAW_SQL_OBJECT
         callee = call.child_by_field_name("function")
         builtin = self._trusted_builtin_path(callee)
         if builtin is not None and (builtin in _COERCION_BY_PATH
@@ -1192,7 +1452,9 @@ class FunctionTaintAnalyzer:
                 stack.append((current, value_pos, True))    # closed after its children
                 callee = current.child_by_field_name("function")
                 args_node = current.child_by_field_name("arguments")
-                if self._fragment_spec_of_call(current) is not None:
+                tag = self._tag_spec(current) if args_node is not None \
+                    and args_node.type == "template_string" else None
+                if tag is not None or self._fragment_spec_of_call(current) is not None:
                     site = current.start_byte               # allocation site
                     self._uf.setdefault(site, site)
                     add(site)
@@ -1207,7 +1469,9 @@ class FunctionTaintAnalyzer:
                 else:
                     # A plain call: its result may be any argument.
                     opaque = opaque or value_pos
-                if args_node is not None:
+                if args_node is not None and tag is None:
+                    # (A verified tag's substitutions are bound values copied
+                    # into the statement: it never is or aliases them.)
                     children = [args_node] if args_node.type == "template_string" else args_node.named_children
                     stack.extend((c, False, False) for c in children if c.type not in _GROUP_SKIP_LEAVES)
                 continue
@@ -1248,7 +1512,11 @@ class FunctionTaintAnalyzer:
         `r.wrap('(', ')')` (literal SQL text only) joins its arguments'
         taint as SQL text. A config method (`r.timeout(ms)`) joins nothing:
         a setting never becomes SQL text, a binding or result data.
-        then/catch/finally/asCallback run the query and change nothing."""
+        then/catch/finally/asCallback run the query and change nothing.
+        sql-template-strings `q.append(x)` (P1 phase 2B-2b-1) has a known
+        effect whatever `x` is: a same-kind statement is composed (taint
+        joined as a spliced fragment), anything else is raw SQL text (taint
+        joined, restored); the kind is kept."""
         callee = call.child_by_field_name("function")
         if callee is None or callee.type != "member_expression":
             return
@@ -1287,16 +1555,27 @@ class FunctionTaintAnalyzer:
         else:
             g, may_be = self._group_info([receiver])
             target = g if may_be else None
-        fragment_name = name is not None and self._kinds.get(name) not in (None, _PLAIN)
+        fragment_name = name is not None and self._kinds.get(name) not in (None, _PLAIN, _RAW_SQL_OBJECT)
         if target is None and not fragment_name:
             return
         fm = self._known_fragment_method(call)
         if fm is not None:
-            if fm[0] != FRAGMENT_METHOD_SQL_TEXT:
-                return                          # a setting / runs the query: no change
             added = CLEAN
-            for a in fm[3]:
-                added = labels.join(added, labels.restore(self._expr_taint(a)))
+            if fm[0] == FRAGMENT_METHOD_APPEND:
+                # Known effect: a same-kind fragment is composed (its SQL
+                # text and bound values join the receiver's); anything else
+                # becomes raw SQL text of the receiver. The kind is kept.
+                for a in fm[3]:
+                    value = self._expr_taint(a)
+                    if self._append_arg_role(a, fm[1]) == _ROLE_SPLICE_FRAGMENT:
+                        added = labels.join(added, labels.keep_only_kind(value, SQL_BOUND_KIND))
+                    else:
+                        added = labels.join(added, labels.restore(value))
+            elif fm[0] != FRAGMENT_METHOD_SQL_TEXT:
+                return                          # a setting / runs the query: no change
+            else:
+                for a in fm[3]:
+                    added = labels.join(added, labels.restore(self._expr_taint(a)))
             if fragment_name:
                 self._taint_weak(name, added)
             if target is not None:

@@ -644,10 +644,10 @@ def test_shadowed_or_unknown_sql_tags_are_not_trusted(prelude):
     assert sqli(module(prelude, f"db.query({tag}`SELECT ${{id}}`);"))
 
 
-# --- Phase 2B-2 targets (not implemented yet) -------------------------------------
+# --- Phase 2B-2 targets -------------------------------------------------------------
 
-@xfail("P1 2B-2: sql-template-strings fragments are not trusted yet")
-def test_fp_sql_template_strings_fragment():
+def test_sql_template_strings_fragment_is_trusted():
+    # P1 2B-2b-1 (formerly a strict xfail); see tests/test_sql_template_strings.py.
     assert not sqli(module("import SQL from 'sql-template-strings';", "db.query(SQL`SELECT ${id}`);"))
 
 

@@ -247,8 +247,71 @@ a production-grade one. Concretely:
       and stores into a container through another name for it
       (`const p = o; p.f = r`).
   - A tagged call on a sink (`` db.query`…${x}` ``) checks every
-    substitution. Tagged SQL templates (`` sql`…` ``, `Prisma.sql`) are not
-    trusted yet.
+    substitution. Tagged SQL templates other than sql-template-strings
+    (`` sql`…` `` from postgres.js, `Prisma.sql`) are not trusted yet.
+  - **sql-template-strings** (checked against version 2.2.2). The `SQL` tag
+    is trusted only when it is traced, in the same file, to the package:
+    `import SQL from 'sql-template-strings'`, `{ SQL }`, `default`,
+    `require(...)`, `require(...).SQL` / `.default`, or a plain alias of
+    those. Not trusted: relative or look-alike module paths, deep paths,
+    `import type`, a name bound more than once in the file, the
+    `SQLStatement` class, and `SQL(...)` called without a template.
+    - Every `${…}` of a trusted tag is a bound parameter. The library
+      stores it and never splices it into the SQL, so even an unknown value
+      or a nested statement is bound. The value cannot inject SQL, but it
+      keeps its taint for every other class:
+      `` eval(SQL`x ${req.query.a}`) `` and `res.send(await db.query(q))` are
+      still reported. Earlier sanitization (`Number(x)`) does not survive
+      the statement.
+    - **Raw-SQL objects are the exception.** mysql and mysql2 `query()`
+      format values on the client with sqlstring, which inserts an object's
+      `toSqlString()` unescaped. Arrays and object values get the same
+      treatment, element by element. A substitution is SQL text, not a
+      bound value, when it may be:
+      - a `.raw(...)` call on a receiver that is not a verified Knex
+        instance (matched by name, conservatively),
+      - a call to `raw` traced to `mysql`, `mysql2` or `sqlstring`,
+      - an object literal with a `toSqlString` member, whose function body
+        then counts as the object's value,
+      - a name assigned one of these.
+      They count in value positions only: parentheses, `await`, ternary
+      branches, `||`/`&&`/`??`, array elements and object values. A raw
+      object hidden behind a function call, a container in a variable, or a
+      computed member (`x['raw'](…)`) is not seen, so it stays bound.
+    - **Knex Raw is a bound value.** Knex's `Raw` defines neither
+      `toSqlString` nor `toPostgres`. sqlstring and mysql2's escaper turn it
+      into an escaped `` `key` = value `` list, and pg JSON-encodes it. Either
+      way the query is broken, but nothing is injected. So
+      `` SQL`${knex.raw('?', [id])}` `` is not reported, inline or through a
+      variable. This holds only when `knex` is traced to the real package
+      and called in the plain `knex.raw(…)` form; any other receiver keeps
+      the name rule above. The Raw's bindings are escaped one by one, so an
+      inline `knex.raw('?', [mysql.raw(id)])` (or a binding with any other
+      raw object, nested Knex calls included) is still SQL text and
+      reported. A Knex Raw *stored in a variable* is not inspected for raw
+      bindings at the tag. Such a binding is still reported at the
+      `knex.raw(…)` call itself, because Knex treats a binding that comes
+      from a call as possibly spliced.
+    - `statement.append(x)` changes the statement in place, through every
+      alias, and returns it. Appending another trusted statement keeps its
+      values bound. Appending anything else (a string, an unknown value,
+      `Number(x)`, a Knex fragment) is raw SQL text and is reported.
+      `setName()` and `useBind()` are settings: their arguments add no
+      taint. Any other method called with arguments, or a store into the
+      statement's properties, is a mutation of unknown effect.
+    - `.text`, `.sql` and `.query` of a trusted statement are its SQL text
+      with placeholders, so `pool.query(q.text, q.values)` is not reported.
+      This applies only to a statement known to be one at that point.
+      Destructuring (`const { text } = q`), computed reads (`q['text']`),
+      string operations on the text, and the same names on other objects are
+      still checked.
+    - A statement passed as a Knex binding (`knex.raw('?', [SQL`…`])`) is
+      treated as possibly spliced and reported. How Knex handles a foreign
+      fragment object is not modelled.
+    - The statement's trust applies at any SQL sink (`query`, `execute`,
+      …), whichever library the client belongs to. In the same way as for
+      Knex fragments, mutations inside a nested function or a callee are
+      not seen.
   - **Library origins are file-wide (temporary):** a client or import name
     that is bound more than once anywhere in the file (a parameter, `catch`
     variable or reassignment of the same name) is not recognised. This can

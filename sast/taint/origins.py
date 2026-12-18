@@ -34,7 +34,13 @@ from typing import Callable, Union
 from tree_sitter import Node
 
 from sast.parser import ParsedFile, ancestors, walk
-from sast.rules.sinks_sources import ENTITY_METHOD_RULES, ORIGIN_RULES, SQL_MODULE_FAMILIES
+from sast.rules.sinks_sources import (
+    ENTITY_METHOD_RULES,
+    ORIGIN_RULES,
+    RAW_SQL_OBJECT_HELPERS,
+    SQL_MODULE_FAMILIES,
+    SQL_TAG_BUILDERS,
+)
 
 # A resolved value: a package's module object (or a member path of it), an
 # object of a recognised kind, or a member of such an object.
@@ -47,11 +53,14 @@ _RULES: dict[tuple[str, tuple[str, ...], str], str] = {
     (r.family, r.path, r.op): r.entity for r in ORIGIN_RULES
 }
 
-# Longest module member path any rule can match, plus one for an explicit
-# `default` segment (`require('pg').default.Pool`). A longer path can never
-# become a recognised object, so it is dropped instead of being extended
-# (which would copy an ever-growing tuple: quadratic in the path length).
-_MAX_MODULE_PATH = max(len(r.path) for r in ORIGIN_RULES) + 1
+# Longest module member path any rule or tracker table (SQL tags, raw-SQL
+# helpers) can match, plus one for an explicit `default` segment
+# (`require('pg').default.Pool`). A longer path can never become a
+# recognised value, so it is dropped instead of being extended (which would
+# copy an ever-growing tuple: quadratic in the path length).
+_MAX_MODULE_PATH = max(
+    [len(r.path) for r in ORIGIN_RULES]
+    + [len(v[2]) for v in (*SQL_TAG_BUILDERS, *RAW_SQL_OBJECT_HELPERS) if v[0] == "module"]) + 1
 
 # Wrappers that pass their operand's value through unchanged.
 _UNWRAP_TYPES = {"parenthesized_expression", "await_expression",
