@@ -202,8 +202,8 @@ a production-grade one. Concretely:
     with only the documented keys. Anything else (an unrecognised receiver,
     a config held in a variable, spreads, computed keys, getters, unknown
     keys) is checked as a whole, as before.
-  - **Raw-SQL APIs are sinks:** Prisma `$queryRawUnsafe` / `$executeRawUnsafe`,
-    Knex `whereRaw` / `orderByRaw` / ... (by name), and `knex.raw` /
+  - **Raw-SQL APIs are sinks:** Prisma `$queryRawUnsafe` / `$executeRawUnsafe`
+    and `$queryRaw` / `$executeRaw` (see Prisma below), Knex `whereRaw` / `orderByRaw` / ... (by name), and `knex.raw` /
     postgres.js `sql.unsafe` (only on a client traced to that package).
   - **Knex bindings are bound parameters, for SQL only.** In
     `knex.raw(sql, bindings)` on a traced Knex instance, a binding that is
@@ -247,8 +247,9 @@ a production-grade one. Concretely:
       and stores into a container through another name for it
       (`const p = o; p.f = r`).
   - A tagged call on a sink (`` db.query`…${x}` ``) checks every
-    substitution. Tagged SQL templates other than sql-template-strings
-    (`` sql`…` `` from postgres.js, `Prisma.sql`) are not trusted yet.
+    substitution. Tagged SQL templates other than sql-template-strings and
+    Prisma (`` sql`…` `` from postgres.js, sql-template-tag, Slonik,
+    Drizzle) are not trusted yet.
   - **sql-template-strings** (checked against version 2.2.2). The `SQL` tag
     is trusted only when it is traced, in the same file, to the package:
     `import SQL from 'sql-template-strings'`, `{ SQL }`, `default`,
@@ -312,6 +313,73 @@ a production-grade one. Concretely:
       …), whichever library the client belongs to. In the same way as for
       Knex fragments, mutations inside a nested function or a callee are
       not seen.
+  - **Prisma** (checked against `@prisma/client` 7.10.1, whose `Sql` class
+    is a bundled copy of sql-template-tag 5.2.1). A Prisma `Sql` object
+    keeps two lists. Its SQL text is the template's literal parts. Its
+    values are sent as bound parameters.
+    - `` prisma.$queryRaw`…${v}` `` and `` prisma.$executeRaw`…${v}` `` are
+      checked on any receiver: a transaction client (`tx.$queryRaw`), or a
+      client imported from your own module. Each `${…}` is handled like
+      this:
+      - a plain value (a literal, request data, `Number(x)`, an array or
+        object literal) is bound, so it cannot inject SQL;
+      - a verified Prisma fragment (`Prisma.sql`…``, `Prisma.raw(…)`,
+        `Prisma.join(…)`, `Prisma.empty`, or a name holding one) is merged
+        into the SQL, so its own SQL text counts. `` ${Prisma.raw(id)} ``
+        is reported, while the values of a nested `` Prisma.sql`a = ${id}` ``
+        stay bound;
+      - a verified fragment of *another* library (a sql-template-strings
+        statement, a Knex `Raw`) is bound, because Prisma merges only its
+        own `Sql` objects. Knex's own `knex.raw` sink still checks the
+        Raw's SQL text;
+      - anything else (the result of an unknown call, a parameter, a
+        fragment built in a helper) might be a Prisma fragment, so it
+        counts as SQL text. This is conservative:
+        `` $queryRaw`…${await f(id)}` `` is reported;
+      - raw-SQL objects (see sql-template-strings above) count as SQL text,
+        conservatively.
+    - `Prisma.sql`…`` behaves like the template forms above. The fragment
+      keeps its safety while passed around as is, at any SQL sink, as for
+      sql-template-strings: `db.query(Prisma.sql`…${id}`)` is not reported.
+      Its `.sql`, `.text` and `.statement` getters keep that safety;
+      `.values`, `.strings`, `inspect()`, string conversion and `await` do
+      not.
+    - The text argument of `Prisma.raw(x)` is SQL text. So are the
+      separator, prefix and suffix of `Prisma.join(values, sep, prefix,
+      suffix)`. Earlier sanitization (`Number(x)`) does not survive, as
+      with every fragment's SQL text. Each element of an array literal
+      passed as `values` is handled like a `${…}` above. Any other `values`
+      argument is classified as a whole: request data is bound, an unknown
+      value counts as SQL text.
+    - `Prisma.empty` is one shared object, so changing it through any
+      name (`e.strings.push(x)`) affects every read of `Prisma.empty` in
+      the file. Changing any Prisma fragment (`q.strings.push(x)`,
+      `q.values = …`, an unknown method with arguments) affects all of its
+      aliases, as for Knex fragments.
+    - The call form `$queryRaw(x)` / `$executeRaw(x)` trusts only a
+      verified Prisma fragment. Prisma accepts any object with a `sql` or
+      `raw` property (duck typing), so a string, `req.body`, an unknown
+      value or another library's statement is checked as SQL text. A
+      fragment that was changed in place is no longer known to be a Prisma
+      fragment, so it is checked as SQL text too (conservative).
+    - Only the `Prisma` namespace of `'@prisma/client'` is trusted:
+      `import { Prisma }`, `import * as pc` / `pc.Prisma`, `require(…)`,
+      and aliases such as `const { sql, raw } = Prisma`. Not trusted: the
+      output of the newer `prisma-client` generator, which is imported from
+      a relative path (`./generated/prisma/client`); the default import
+      used as the namespace (`import Prisma from '@prisma/client'; Prisma.sql`); `@prisma/client/sql` (TypedSQL); `@prisma/client/runtime/*`;
+      look-alike packages; `new Prisma.Sql(…)`; and `Prisma.sql(…)` called
+      without a template. Code that uses the new generator therefore gets
+      conservative findings for nested fragments.
+    - Known limitations:
+      - a list of fragments built at runtime and passed to `Prisma.join`
+        is reported, because array elements have no tracked kind. This
+        covers `const conds = [Prisma.sql`…`]` and
+        `rows.map(r => Prisma.sql`(${r.a})`)`. With `conds.push(Prisma.sql`…`)`
+        nothing is reported, but only because `xs.push(v)` never taints
+        `xs`; a pushed `Prisma.raw(id)` is missed for the same reason;
+      - a sink reached through a computed or aliased name (`prisma['$queryRaw']`,
+        `const q = prisma.$queryRaw.bind(prisma)`) is not seen.
   - **Library origins are file-wide (temporary):** a client or import name
     that is bound more than once anywhere in the file (a parameter, `catch`
     variable or reassignment of the same name) is not recognised. This can
