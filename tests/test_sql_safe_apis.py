@@ -651,14 +651,14 @@ def test_sql_template_strings_fragment_is_trusted():
     assert not sqli(module("import SQL from 'sql-template-strings';", "db.query(SQL`SELECT ${id}`);"))
 
 
-@xfail("P1 2B-2: Prisma.sql fragments are not trusted yet")
-def test_fp_prisma_sql_fragment():
+def test_prisma_sql_fragment_is_trusted():
+    # P1 2B-2b-2 (formerly a strict xfail); see tests/test_prisma_tagged_sql.py.
     prelude = "import { Prisma } from '@prisma/client';"
     assert not sqli(module(prelude, "db.query(Prisma.sql`SELECT ${id}`);"))
 
 
-@xfail("P1 2B-2: raw fragments spliced into $queryRaw are not modelled yet")
-def test_fn_prisma_raw_spliced_into_query_raw():
+def test_prisma_raw_spliced_into_query_raw_is_reported():
+    # P1 2B-2b-2 (formerly a strict xfail); see tests/test_prisma_tagged_sql.py.
     prelude = "import { PrismaClient, Prisma } from '@prisma/client'; const prisma = new PrismaClient();"
     assert sqli(module(prelude, "await prisma.$queryRaw`SELECT * FROM ${Prisma.raw(id)}`;"))
 

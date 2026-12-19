@@ -28,6 +28,12 @@ class SinkDef:
     arg_indices: tuple[int, ...] = field(default_factory=lambda: (0,))  # which call args to check; () = all
     is_property_assignment: bool = False  # True for things like `el.innerHTML = x`
     constructible: bool = False  # also matched as a constructor, i.e. `new Function(x)`
+    # P1 phase 2B-2b-2: a raw-SQL method that takes a SQL statement of this
+    # fragment kind. Its tagged form (`` m`...${v}` ``) builds that statement
+    # from the template (TagSpec semantics of the kind); in its call form
+    # only an argument known to be a fragment of this kind keeps its
+    # `sql-bound` state -- anything else is checked as SQL text.
+    tag_kind: str | None = None
 
 
 # --- Taint sources ----------------------------------------------------------
@@ -104,6 +110,19 @@ SINKS: list[SinkDef] = [
             "Tainted data in a raw SQL string passed to $queryRawUnsafe(). Use $queryRaw with a tagged template instead."),
     SinkDef("$executeRawUnsafe", VulnClass.SQLI, Severity.CRITICAL, "CWE-89",
             "Tainted data in a raw SQL string passed to $executeRawUnsafe(). Use $executeRaw with a tagged template instead."),
+    # P1 phase 2B-2b-2 (D15/D16): Prisma's `$queryRaw` / `$executeRaw`, on any
+    # receiver (transaction clients, clients imported from a local module).
+    # Verified against @prisma/client 7.10.1 runtime/client.js: the query is
+    # accepted when `q.raw !== undefined || q.sql !== undefined`; a template
+    # (`Array.isArray(q) && Array.isArray(q.raw)`) becomes `new Sql(strings,
+    # values)`, anything else is used as is -- duck typed (`q.sql` / `q.text`
+    # / `q.strings`, plus `q.values`). Extra arguments of the call form are
+    # dropped, so only argument 0 matters.
+    *(SinkDef(m, VulnClass.SQLI, Severity.CRITICAL, "CWE-89",
+              f"Tainted data spliced into the SQL of Prisma {m}: through Prisma.raw(), an unverified "
+              f"fragment or a non-fragment query object. Use {m}`...${{value}}` substitutions, which are bound.",
+              tag_kind="prisma.sql")
+      for m in ("$queryRaw", "$executeRaw")),
     # Knex: every *Raw method is (sql, bindings) -- only argument 0 is SQL
     # text; bindings (array, named object or single value) are escaped by
     # Knex and are never checked. Kept explicit so a change to the default
@@ -337,6 +356,9 @@ FRAGMENT_TEXT_GETTERS: dict[str, frozenset[str]] = {
     # get text() -> strings joined with $1..$n; get sql() -> joined with ?;
     # get query() -> this.bind ? this.text : this.sql.
     "sqlts.statement": frozenset({"text", "sql", "query"}),
+    # Prisma Sql (sql-template-tag 5.2.1): get sql() -> strings joined with
+    # `?`; get text() -> `$n`; get statement() -> `:n`.
+    "prisma.sql": frozenset({"sql", "text", "statement"}),
 }
 
 
@@ -346,9 +368,16 @@ class TagSpec:
     fragment of `fragment_kind`. The literal parts are SQL text written in
     the code. Every substitution is a value the library binds as a
     parameter -- the tag never splices one into the SQL (see
-    RAW_SQL_OBJECT_HELPERS for what a client may still do with it)."""
+    RAW_SQL_OBJECT_HELPERS for what a client may still do with it).
+
+    `merges_own_fragments` (P1 phase 2B-2b-2, Prisma): a substitution that is
+    a fragment of `fragment_kind` itself is merged into the SQL (its text
+    spliced, its values still bound), and one that may be such a fragment
+    (UNKNOWN) is treated as SQL text. A verified fragment of another library
+    is not merged: it is bound like any other value (D14)."""
     fragment_kind: str
     family: str
+    merges_own_fragments: bool = False
 
 
 # Keyed by the origin-resolved value of the tag expression (origins.py):
@@ -361,6 +390,45 @@ SQL_TAG_BUILDERS: dict[tuple, TagSpec] = {
     ("module", "sqlts", ()): TagSpec("sqlts.statement", "sqlts"),
     ("module", "sqlts", ("SQL",)): TagSpec("sqlts.statement", "sqlts"),
     ("module", "sqlts", ("default",)): TagSpec("sqlts.statement", "sqlts"),
+    # Prisma (P1 phase 2B-2b-2), verified against @prisma/client 7.10.1 and
+    # @prisma/client-generator-js 7.10.1: the generated client sets
+    # `Prisma.sql = sqltag` (sql-template-tag 5.2.1's `sql`, bundled in
+    # @prisma/client-runtime-utils): `new Sql(strings, values)`, whose
+    # constructor merges every value that is `instanceof Sql` (strings
+    # spliced, values copied) and stores every other value as a parameter.
+    # Only `Prisma` from '@prisma/client' itself (D17): not a default import,
+    # a relative generated-client path or '@prisma/client/sql' (TypedSQL).
+    ("module", "prisma", ("Prisma", "sql")): TagSpec("prisma.sql", "prisma", merges_own_fragments=True),
+}
+
+
+@dataclass(frozen=True)
+class ModuleFragmentBuilder:
+    """A module-level function that returns a SQL fragment (P1 phase
+    2B-2b-2). Every argument from `text_from` on is SQL text (spliced as
+    is). Argument `values_index` (if any) is a list of values treated like
+    the substitutions of the kind's tag (TagSpec) -- an array literal is
+    opened one level, anything else is classified whole."""
+    fragment_kind: str
+    text_from: int
+    values_index: int | None = None
+
+
+# Keyed by the origin-resolved value of the callee (origins.py). Never
+# matched by name. sql-template-tag 5.2.1:
+#   raw(value)  -> new Sql([value], [])                 (value: SQL text)
+#   join(values, separator = ",", prefix = "", suffix = "")
+#               -> new Sql([prefix, ...separators, suffix], values)
+MODULE_FRAGMENT_BUILDERS: dict[tuple, ModuleFragmentBuilder] = {
+    ("module", "prisma", ("Prisma", "raw")): ModuleFragmentBuilder("prisma.sql", text_from=0),
+    ("module", "prisma", ("Prisma", "join")): ModuleFragmentBuilder("prisma.sql", text_from=1, values_index=0),
+}
+
+# Module-level fragment *objects* (P1 phase 2B-2b-2): `empty = raw("")`, one
+# shared, mutable object -- every read is the same fragment (D19: one alias
+# group per constant and file).
+FRAGMENT_CONSTANTS: dict[tuple, str] = {
+    ("module", "prisma", ("Prisma", "empty")): "prisma.sql",
 }
 
 # Raw-SQL objects (P1 phase 2B-2b-1). mysql / mysql2 `query()` format values

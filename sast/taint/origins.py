@@ -36,6 +36,8 @@ from tree_sitter import Node
 from sast.parser import ParsedFile, ancestors, walk
 from sast.rules.sinks_sources import (
     ENTITY_METHOD_RULES,
+    FRAGMENT_CONSTANTS,
+    MODULE_FRAGMENT_BUILDERS,
     ORIGIN_RULES,
     RAW_SQL_OBJECT_HELPERS,
     SQL_MODULE_FAMILIES,
@@ -54,13 +56,14 @@ _RULES: dict[tuple[str, tuple[str, ...], str], str] = {
 }
 
 # Longest module member path any rule or tracker table (SQL tags, raw-SQL
-# helpers) can match, plus one for an explicit `default` segment
+# helpers, module fragment builders and constants) can match, plus one for an explicit `default` segment
 # (`require('pg').default.Pool`). A longer path can never become a
 # recognised value, so it is dropped instead of being extended (which would
 # copy an ever-growing tuple: quadratic in the path length).
 _MAX_MODULE_PATH = max(
     [len(r.path) for r in ORIGIN_RULES]
-    + [len(v[2]) for v in (*SQL_TAG_BUILDERS, *RAW_SQL_OBJECT_HELPERS) if v[0] == "module"]) + 1
+    + [len(v[2]) for v in (*SQL_TAG_BUILDERS, *RAW_SQL_OBJECT_HELPERS, *MODULE_FRAGMENT_BUILDERS,
+                           *FRAGMENT_CONSTANTS) if v[0] == "module"]) + 1
 
 # Wrappers that pass their operand's value through unchanged.
 _UNWRAP_TYPES = {"parenthesized_expression", "await_expression",

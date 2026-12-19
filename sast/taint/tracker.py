@@ -34,6 +34,7 @@ from sast.models import Finding, VulnClass
 from sast.parser import ParsedFile, ancestors
 from sast.rules.sinks_sources import (
     COERCIONS,
+    FRAGMENT_CONSTANTS,
     FRAGMENT_GETTERS_WITHOUT_ARGS,
     FRAGMENT_METHOD_APPEND,
     FRAGMENT_METHOD_CONFIG,
@@ -43,6 +44,7 @@ from sast.rules.sinks_sources import (
     FRAGMENT_TEXT_GETTERS,
     GLOBAL_OBJECT_NAMES,
     GUARDED_BUILTIN_NAMES,
+    MODULE_FRAGMENT_BUILDERS,
     PRESERVING_FUNCTIONS,
     PRESERVING_METHODS,
     PROVENANCE_SINKS,
@@ -57,6 +59,7 @@ from sast.rules.sinks_sources import (
     SQL_FRAGMENT_BUILDERS,
     SQL_TAG_BUILDERS,
     FragmentSpec,
+    ModuleFragmentBuilder,
     SinkDef,
     SourceDef,
     TagSpec,
@@ -142,6 +145,21 @@ _TAG_FAMILIES = frozenset(spec.family for spec in SQL_TAG_BUILDERS.values())
 _FRAGMENT_FAMILIES = frozenset(entity.split(".")[0] for entity, _ in SQL_FRAGMENT_BUILDERS) | _TAG_FAMILIES
 
 _ALL_TEXT_GETTERS: frozenset[str] = frozenset().union(*FRAGMENT_TEXT_GETTERS.values())
+
+# P1 phase 2B-2b-2 (Prisma). The tag semantics of each fragment kind (for
+# raw-SQL sinks that build a statement of that kind from a template).
+_TAG_SPEC_BY_KIND: dict[str, TagSpec] = {spec.fragment_kind: spec for spec in SQL_TAG_BUILDERS.values()}
+# Last path segment of every module fragment builder / constant: a cheap
+# name check before the origin resolver is asked.
+_MODULE_BUILDER_NAMES = frozenset(key[2][-1] for key in MODULE_FRAGMENT_BUILDERS)
+_FRAGMENT_CONSTANT_NAMES = frozenset(key[2][-1] for key in FRAGMENT_CONSTANTS)
+# Alias group of each fragment constant: one per constant and file (D19).
+# Negative, so it never collides with an allocation site (a byte offset).
+_CONSTANT_GROUPS: dict[tuple, int] = {key: -(i + 1) for i, key in enumerate(FRAGMENT_CONSTANTS)}
+# Names of raw-SQL sinks with tag semantics (`$queryRaw`): a file that
+# mentions one tracks value kinds even without a recognised import, so
+# that their template substitutions can be classified (D15).
+_TAG_SINK_NAMES: tuple[bytes, ...] = tuple(s.pattern.encode() for s in SINKS if s.tag_kind)
 
 # Value kind of a raw-SQL object (RAW_SQL_OBJECT_HELPERS): a client that
 # formats values into the SQL inserts it unescaped. Only assigned in files
@@ -448,7 +466,8 @@ class FunctionTaintAnalyzer:
     """Runs one taint-tracking pass over a single function/module scope."""
 
     def __init__(self, pf: ParsedFile, file_relpath: str, path_cache: PathCache | None = None,
-                 shadowed_builtins: frozenset[str] | None = None, origins: Origins | None = None):
+                 shadowed_builtins: frozenset[str] | None = None, origins: Origins | None = None,
+                 tag_sinks_present: bool | None = None):
         self.pf = pf
         self.file_relpath = file_relpath
         self._path_cache: PathCache = path_cache if path_cache is not None else {}
@@ -475,10 +494,15 @@ class FunctionTaintAnalyzer:
         # in files that import a library with fragment builders (the map is
         # needed only to classify bindings of a recognised builder call).
         self._kinds: dict[str, str] = {}
-        self._track_kinds: bool = bool(self._origins.families & _FRAGMENT_FAMILIES)
+        # The file mentions a raw-SQL sink with tag semantics (`$queryRaw`,
+        # P1 phase 2B-2b-2); computed once per file by analyze_file.
+        if tag_sinks_present is None:
+            tag_sinks_present = mentions_tag_sinks(pf)
+        self._track_kinds: bool = bool(self._origins.families & _FRAGMENT_FAMILIES) or tag_sinks_present
         # The file imports a library with a SQL template tag (P1 phase
-        # 2B-2b-1); implies _track_kinds.
-        self._tags_present: bool = bool(self._origins.families & _TAG_FAMILIES)
+        # 2B-2b-1), or mentions a sink that builds a tagged statement
+        # (P1 phase 2B-2b-2); implies _track_kinds.
+        self._tags_present: bool = bool(self._origins.families & _TAG_FAMILIES) or tag_sinks_present
         # Work counter for kind classification (separate from
         # eval_node_visits so existing bounds are unaffected).
         self.kind_node_visits: int = 0
@@ -558,6 +582,10 @@ class FunctionTaintAnalyzer:
         plan = self._plan(node)
         if type(plan) is Taint:
             return plan
+        return self._eval_plan(plan)
+
+    def _eval_plan(self, plan: list) -> Taint:
+        """Evaluate a frame (see `_expr_taint`) and everything below it."""
         stack: list[list] = [plan]
         all_live = labels.ALL_CLASSES
         while stack:
@@ -622,6 +650,12 @@ class FunctionTaintAnalyzer:
             obj = node.child_by_field_name("object")
             if obj is None:
                 return CLEAN
+            if t == "member_expression" and self._tags_present:
+                constant = self._fragment_constant(node)
+                if constant is not None:
+                    # `Prisma.empty`: a library object, clean -- unless it
+                    # was changed through an alias (D19).
+                    return self._group_added.get(self._find(constant[1]), CLEAN) if self._group_added else CLEAN
             if t == "member_expression" and self._is_fragment_text_getter(node, obj):
                 # `statement.text`: the SQL text with placeholders -- never
                 # the bound values -- so the fragment's taint as is.
@@ -680,14 +714,24 @@ class FunctionTaintAnalyzer:
         args_node = node.child_by_field_name("arguments")
         args = list(args_node.named_children) if args_node is not None else []
 
-        if self._tags_present and args_node is not None and args_node.type == "template_string" \
-                and self._tag_spec(node) is not None:
+        tag = self._tag_spec(node) if self._tags_present and args_node is not None \
+            and args_node.type == "template_string" else None
+        if tag is not None:
             # `` SQL`... ${v} ...` `` with an origin-verified tag: the literal
             # parts are SQL text written in the code (clean); every
             # substitution is a bound value (`sql-bound`: SQLI neutralized,
             # every other class live), except one that may be a raw-SQL
-            # object, which a client may insert unescaped (SQL text).
-            pairs = self._tag_children(args_node)
+            # object, which a client may insert unescaped (SQL text) -- and,
+            # for Prisma, one that is or may be a Prisma fragment (merged).
+            return self._statement_plan(args_node, tag)
+
+        builder = self._module_builder(node) if self._tags_present else None
+        if builder is not None:
+            # `Prisma.raw(text)` / `Prisma.join(values, sep, prefix, suffix)`:
+            # a new fragment whose text arguments are SQL text (unknown-call
+            # rule: restored) and whose values are classified like the tag's
+            # substitutions.
+            pairs = self._module_builder_children(builder, args)
             if not pairs:
                 return CLEAN
             return [_SQL_FRAGMENT, [c for c, _ in pairs], 0, CLEAN, tuple(r for _, r in pairs)]
@@ -794,11 +838,17 @@ class FunctionTaintAnalyzer:
         value = self._origins.resolve(call.child_by_field_name("function"))
         return SQL_TAG_BUILDERS.get(value) if value is not None else None
 
-    def _tag_children(self, template: Node) -> list[tuple[Node, int]]:
-        """The substitutions of a verified tag's template with their roles:
-        _ROLE_BIND, or _ROLE_SPLICE_UNKNOWN (SQL text, restored) for one that
-        may be a raw-SQL object. An UNKNOWN value is bound: the tag stores
-        every value as a parameter."""
+    def _statement_plan(self, template: Node, tag: TagSpec):
+        """Frame for the statement a tag builds from `template` (CLEAN when
+        it has no substitutions)."""
+        pairs = self._tag_children(template, tag)
+        if not pairs:
+            return CLEAN
+        return [_SQL_FRAGMENT, [c for c, _ in pairs], 0, CLEAN, tuple(r for _, r in pairs)]
+
+    def _tag_children(self, template: Node, tag: TagSpec) -> list[tuple[Node, int]]:
+        """The substitutions of a verified tag's template with their roles
+        (`_substitution_role`)."""
         pairs: list[tuple[Node, int]] = []
         for sub in template.named_children:
             if sub.type != "template_substitution":
@@ -806,8 +856,106 @@ class FunctionTaintAnalyzer:
             expr = next((c for c in sub.named_children if c.type != "comment"), None)
             if expr is None:
                 continue
-            pairs.append((expr, _ROLE_SPLICE_UNKNOWN if self._may_be_raw_sql_object(expr) else _ROLE_BIND))
+            pairs.append((expr, self._substitution_role(expr, tag)))
         return pairs
+
+    def _substitution_role(self, expr: Node, tag: TagSpec) -> int:
+        """Role of a value a tag stores (a substitution, or an element of
+        `Prisma.join`'s values).
+
+        sql-template-strings (D12): _ROLE_BIND -- the tag stores every value
+        as a parameter, even an UNKNOWN one -- or _ROLE_SPLICE_UNKNOWN (SQL
+        text, restored) for one that may be a raw-SQL object (U1).
+
+        Prisma (`merges_own_fragments`, D14), in this order: a verified
+        fragment of the tag's own kind is merged (_ROLE_SPLICE_FRAGMENT: its
+        SQL-text taint as is, its values still bound); a possible raw-SQL
+        object is SQL text (U1, conservative: the statement may go to mysql);
+        a PLAIN value or a verified fragment of another library is bound
+        (Prisma merges only its own `Sql` instances); anything else is
+        UNKNOWN -- it may be a Prisma fragment -- and treated as SQL text."""
+        if not tag.merges_own_fragments:
+            return _ROLE_SPLICE_UNKNOWN if self._may_be_raw_sql_object(expr) else _ROLE_BIND
+        kind = self._kind(expr)
+        if kind == tag.fragment_kind:
+            return _ROLE_SPLICE_FRAGMENT
+        if self._may_be_raw_sql_object(expr):
+            return _ROLE_SPLICE_UNKNOWN
+        if kind is not None and kind != _RAW_SQL_OBJECT:
+            return _ROLE_BIND               # PLAIN, or another library's fragment
+        return _ROLE_SPLICE_UNKNOWN
+
+    # -- module fragment builders and constants (P1 phase 2B-2b-2) -----------
+
+    def _module_builder(self, call: Node) -> ModuleFragmentBuilder | None:
+        """The ModuleFragmentBuilder when `call` is a plain call (not tagged,
+        no spread argument) of a function the origin resolver traces to one
+        (`Prisma.raw(...)`, `Prisma.join(...)`); None otherwise."""
+        args_node = call.child_by_field_name("arguments")
+        if args_node is None or args_node.type != "arguments":
+            return None
+        callee = call.child_by_field_name("function")
+        if callee is None:
+            return None
+        inner = _unwrap_transparent(callee)
+        if inner is None:
+            return None
+        if inner.type == "member_expression":
+            prop = inner.child_by_field_name("property")
+            if prop is None or self.pf.text(prop) not in _MODULE_BUILDER_NAMES:
+                return None
+        elif inner.type != "identifier":
+            return None
+        value = self._origins.resolve(callee)
+        builder = MODULE_FRAGMENT_BUILDERS.get(value) if value is not None else None
+        if builder is None or any(a.type == "spread_element" for a in args_node.named_children):
+            return None
+        return builder
+
+    def _module_builder_children(self, builder: ModuleFragmentBuilder,
+                                 args: list[Node]) -> list[tuple[Node, int]]:
+        """Arguments of a module fragment builder with their roles: SQL text
+        (_ROLE_OTHER: restored) from `text_from` on; the values list
+        classified like the kind's tag substitutions (an array literal
+        opened one level)."""
+        tag = _TAG_SPEC_BY_KIND[builder.fragment_kind]
+        pairs: list[tuple[Node, int]] = []
+        args = [a for a in args if a.type != "comment"]
+        for i, arg in enumerate(args):
+            if i == builder.values_index:
+                node = _unwrap_transparent(arg)
+                elements = [arg]
+                if node is not None and node.type == "array":
+                    elements = []
+                    for el in node.named_children:
+                        if el.type == "comment":
+                            continue
+                        if el.type == "spread_element":
+                            el = next((c for c in el.named_children if c.type != "comment"), None)
+                            if el is None:
+                                continue
+                            # `...xs`: the elements of xs, classified as a whole
+                        elements.append(el)
+                for el in elements:
+                    pairs.append((el, self._substitution_role(el, tag)))
+            elif i >= builder.text_from:
+                pairs.append((arg, _ROLE_OTHER))
+        return pairs
+
+    def _fragment_constant(self, member: Node) -> tuple[str, int] | None:
+        """(kind, alias group) when `member` is a module fragment constant
+        the origin resolver traces (`Prisma.empty`); None otherwise."""
+        prop = member.child_by_field_name("property")
+        if prop is None or prop.type != "property_identifier" \
+                or self.pf.text(prop) not in _FRAGMENT_CONSTANT_NAMES:
+            return None
+        value = self._origins.resolve(member)
+        kind = FRAGMENT_CONSTANTS.get(value) if value is not None else None
+        if kind is None:
+            return None
+        g = _CONSTANT_GROUPS[value]
+        self._uf.setdefault(g, g)
+        return kind, g
 
     def _append_arg_role(self, arg: Node, kinds: frozenset[str]) -> int:
         """Role of an argument of a known `append`: a fragment of a kind that
@@ -849,7 +997,9 @@ class FunctionTaintAnalyzer:
             prop = callee.child_by_field_name("property")
             if prop is not None and prop.type == "property_identifier" \
                     and self.pf.text(prop) == RAW_SQL_OBJECT_METHOD:
-                return self._fragment_spec_of_call(call) is None
+                # Not a verified Prisma.raw either: it returns a Prisma Sql
+                # (no toSqlString). Its argument is walked instead.
+                return self._fragment_spec_of_call(call) is None and self._module_builder(call) is None
         value = self._origins.resolve(callee)
         return value is not None and value in RAW_SQL_OBJECT_HELPERS
 
@@ -948,10 +1098,11 @@ class FunctionTaintAnalyzer:
             elif t == "call_expression":
                 if self._is_raw_sql_object_call(current):
                     return True
-                if self._fragment_spec_of_call(current) is not None:
-                    # A verified Knex fragment is escaped as an object, but
-                    # sqlstring escapes its `bindings` array element by
-                    # element: a raw object among the arguments stays raw.
+                if self._fragment_spec_of_call(current) is not None or self._module_builder(current) is not None:
+                    # A verified Knex / Prisma fragment is escaped as an
+                    # object, but sqlstring escapes its arrays (`bindings`;
+                    # Prisma's `strings` / `values`) element by element: a
+                    # raw object among the arguments stays raw.
                     args_node = current.child_by_field_name("arguments")
                     stack.extend(a for a in args_node.named_children if a.type != "comment")
             elif t in ("identifier", "shorthand_property_identifier"):
@@ -1175,6 +1326,14 @@ class FunctionTaintAnalyzer:
                     if not meet(_PLAIN):        # request data: JSON, never an object with methods
                         return None
                     continue
+                constant = self._fragment_constant(current) \
+                    if t == "member_expression" and self._tags_present else None
+                if constant is not None:
+                    # `Prisma.empty` (unless changed through an alias, D19).
+                    kind = constant[0] if frag_ok and self._find(constant[1]) not in self._group_mutated else None
+                    if not meet(kind):
+                        return None
+                    continue
                 obj = current.child_by_field_name("object")
                 if obj is None:
                     return None
@@ -1253,6 +1412,9 @@ class FunctionTaintAnalyzer:
         spec = self._fragment_spec_of_call(call)
         if spec is not None:
             return spec.fragment_kind
+        builder = self._module_builder(call) if self._tags_present else None
+        if builder is not None:
+            return builder.fragment_kind
         if self._tags_present and self._is_raw_sql_object_call(call):
             return _RAW_SQL_OBJECT
         callee = call.child_by_field_name("function")
@@ -1454,7 +1616,8 @@ class FunctionTaintAnalyzer:
                 args_node = current.child_by_field_name("arguments")
                 tag = self._tag_spec(current) if args_node is not None \
                     and args_node.type == "template_string" else None
-                if tag is not None or self._fragment_spec_of_call(current) is not None:
+                copies = tag is not None or (self._tags_present and self._module_builder(current) is not None)
+                if copies or self._fragment_spec_of_call(current) is not None:
                     site = current.start_byte               # allocation site
                     self._uf.setdefault(site, site)
                     add(site)
@@ -1469,13 +1632,22 @@ class FunctionTaintAnalyzer:
                 else:
                     # A plain call: its result may be any argument.
                     opaque = opaque or value_pos
-                if args_node is not None and tag is None:
+                if args_node is not None and not copies:
                     # (A verified tag's substitutions are bound values copied
-                    # into the statement: it never is or aliases them.)
+                    # into the statement: it never is or aliases them. So
+                    # are a Prisma.raw / Prisma.join's arguments: text and
+                    # merged fragments are copied, other values bound.)
                     children = [args_node] if args_node.type == "template_string" else args_node.named_children
                     stack.extend((c, False, False) for c in children if c.type not in _GROUP_SKIP_LEAVES)
                 continue
             if t in ("member_expression", "subscript_expression"):
+                constant = self._fragment_constant(current) \
+                    if t == "member_expression" and self._tags_present else None
+                if constant is not None:
+                    add(constant[1])                        # `Prisma.empty` (D19)
+                    if value_pos:
+                        direct = True
+                    continue
                 # A part of a value holding fragments may be one of them. The
                 # property name / index is not data that ends up in the value.
                 obj = current.child_by_field_name("object")
@@ -1832,6 +2004,16 @@ class FunctionTaintAnalyzer:
         if args_node is None:
             return False
         if args_node.type == "template_string":
+            if sink.tag_kind is not None and self._track_kinds:
+                # `` prisma.$queryRaw`...${v}` `` (D15): the method builds the
+                # statement with its tag's semantics -- PLAIN values bound,
+                # Prisma fragments merged, anything else SQL text.
+                plan = self._statement_plan(args_node, _TAG_SPEC_BY_KIND[sink.tag_kind])
+                value = plan if type(plan) is Taint else self._eval_plan(plan)
+                if value.is_live_for(sink.vuln_class):
+                    self._report(node, sink, value, sink_label)
+                    return True
+                return False
             # Tagged call on a sink (db.query`...${x}`): the tag's semantics
             # are unknown, so the whole template -- every substitution -- is
             # the checked argument.
@@ -1853,6 +2035,13 @@ class FunctionTaintAnalyzer:
                 value = labels.drop_kind(self._expr_taint(text_node), SQL_BOUND_KIND)
             else:
                 value = self._expr_taint(args[idx])
+                if sink.tag_kind is not None and value.sanitized \
+                        and self._kind_if_tracked(args[idx]) != sink.tag_kind:
+                    # `prisma.$queryRaw(x)` (D16): only a verified Prisma
+                    # fragment is trusted. Prisma duck-types anything with
+                    # `sql` / `raw` (`req.body`, another library's statement,
+                    # an UNKNOWN value), so its SQL text is checked as is.
+                    value = labels.drop_kind(value, SQL_BOUND_KIND)
             if value.is_live_for(sink.vuln_class):
                 self._report(node, sink, value, sink_label)
                 return True
@@ -2095,6 +2284,14 @@ class FunctionTaintAnalyzer:
                 obj = _unwrap_transparent(target.child_by_field_name("object"))
                 if name in self._may_be or obj is None or obj.type != "identifier":
                     self._mutate_group(g, labels.restore(value))
+            elif self._tags_present:
+                # The root holds no fragment, but the object written may
+                # still be one reached through it (`Prisma.empty.strings[0]
+                # = v`: a shared constant, D19).
+                obj = target.child_by_field_name("object")
+                og, may_be = self._group_info([obj]) if obj is not None else (None, False)
+                if og is not None and may_be:
+                    self._mutate_group(og, labels.restore(value))
             if not (kind == _PLAIN and self._kinds.get(name) == _PLAIN):
                 self._pop_kind(name)
             self._weak_group(name, (group[0], False))
@@ -2447,13 +2644,23 @@ def collect_scope_roots(root: Node) -> list[Node]:
     return scopes
 
 
+def mentions_tag_sinks(pf: ParsedFile) -> bool:
+    """Whether the source mentions a raw-SQL sink with tag semantics
+    (`$queryRaw`, `$executeRaw`; P1 phase 2B-2b-2). A plain substring scan:
+    a mention in a comment or string only costs kind bookkeeping."""
+    source = pf.source
+    return any(name in source for name in _TAG_SINK_NAMES)
+
+
 def analyze_file(pf: ParsedFile, file_relpath: str) -> list[Finding]:
     findings: list[Finding] = []
     path_cache: PathCache = {}  # shared by every scope of this file
     shadowed = find_shadowed_builtins(pf)  # one O(n) pass per file
     origins = resolve_origins(pf, _is_binding_or_assignment_target)  # once per file
+    tag_sinks = mentions_tag_sinks(pf)
     for scope_root in collect_scope_roots(pf.root):
         analyzer = FunctionTaintAnalyzer(pf, file_relpath, path_cache,
-                                         shadowed_builtins=shadowed, origins=origins)
+                                         shadowed_builtins=shadowed, origins=origins,
+                                         tag_sinks_present=tag_sinks)
         findings.extend(analyzer.analyze(scope_root))
     return findings
