@@ -49,7 +49,7 @@ app.get("/calc", (req, res) => {
   res.send(String(result));
 });
 
-// --- Hardcoded secret (pattern rule) ---
+// --- Hardcoded secret (pattern rule): FAKE, non-functional key, test fixture only ---
 const apiKey = "sk_live_51Hxyz9AbCdEfGhIjKlMnOpQrStUvWxYz";
 
 // --- Insecure randomness (pattern rule) ---
